@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { scopeChainOf } from '@deepseek-ai/dsh-scope'
+import { currentSection, liveProgramBindings, programBindings, sameBinding } from './registry-sdk.mjs'
 
 const name = 'arena_tool_help'
 const sectionName = 'arena:tool-help'
@@ -101,8 +102,13 @@ function batchReference(members) {
 // Both supported PTC executors build the runtime's tools namespace from the
 // step view. Their reserved transport and scoped SDK sections identify it;
 // an unrelated schema named run_code does not establish any nested bindings.
-export function programToolRoutes(ctx, agent, toolSet, directTools, sections) {
-  if (!agent || !toolSet || !directTools?.some(tool=>tool.name==='run_code')) return
+export function programToolRoutes(ctx, agent, toolSet, directTools, sections, toolStep) {
+  if (!agent || !directTools?.some(tool=>tool.name==='run_code')) return
+  if (toolStep) {
+    const bindings = toolStep.agent===agent && programBindings(sections,toolStep)
+    return bindings ? {language:'typescript',names:[...bindings.keys()].sort()} : undefined
+  }
+  if (!toolSet) return
   const active = key => sections?.some(item => item.name === key && !item.retire && !item.complete && item.text?.trim())
   if (!active('tools:ptc-only') || !active('tools:sdk')) return
   const language = ctx.get?.('ptcRuntime')?.language
@@ -112,14 +118,14 @@ export function programToolRoutes(ctx, agent, toolSet, directTools, sections) {
 
 // Harness publishes per-tool and shared tool:* instructions without a family
 // membership field. Shared topics are discoverable by their own section IDs.
-function reference(ctx, assembly, visible, agent, args, program, bindingSdk) {
+function reference(ctx, assembly, visible, agent, args, program, bindingSdk, registryBindings) {
   const active = assembly.sections.filter(section => !section.retire && !section.complete && section.text?.trim())
   const render = section => renderPrompt({...assembly, sections:[section]})
   // The bridge's batch and literal script forms operate on direct wire calls.
   const direct = new Map(assembly.tools.filter(tool=>tool.name!==batchName).map(tool=>[tool.name,tool]))
   const nested = new Set(program?.names)
   const callable = toolName => direct.has(toolName) || nested.has(toolName)
-  const hasCua = cuaNames.some(toolName => callable(toolName) && visible.has(toolName))
+  const hasCua = cuaNames.some(toolName => callable(toolName) && (visible.has(toolName) || registryBindings?.has(toolName)))
   const batchMembers = [...batchTools].filter(toolName => direct.has(toolName)).sort()
   if (batchMembers.length) direct.set(batchName,batchReference(batchMembers))
   const cua = hasCua && active.find(section => section.name === cuaTopic)
@@ -132,6 +138,7 @@ function reference(ctx, assembly, visible, agent, args, program, bindingSdk) {
     const owner = section.name.slice(5)
     if (owner === batchName && !nested.has(owner)) return false
     if (visible.has(owner)) return callable(owner)
+    if (registryBindings) return nested.has(owner)
     if (cuaNames.includes(owner)) return false
     return !scopes.some(scope => ctx.tools.get(owner, scope))
   })
@@ -158,14 +165,15 @@ function reference(ctx, assembly, visible, agent, args, program, bindingSdk) {
     if (program) lines.push('', 'Inside run_code ('+program.language+'), request help with name:', ...program.names,
       'Request {sdk:true} for the native program SDK.')
     lines.push('', 'Published instructions (request with guide):', ...topics.sort())
-    if (callable('skill') && visible.has('skill')) lines.push('', 'For available skills, request {name:"skill"}.')
+    if (callable('skill') && (visible.has('skill') || registryBindings?.has('skill'))) lines.push('', 'For available skills, request {name:"skill"}.')
     return lines.join('\n')
   }
   if (args.sdk && args.name === batchName && batchMembers.length && !nested.has(batchName))
     return 'The read batch is a direct Desktop call.'
   const outer = direct.get(args.name)
   const binding = nested.has(args.name) && definition
-  if (!outer && !binding) return 'Tool unavailable in this step. Request the current list with {}.'
+  const registryBinding = registryBindings?.get(args.name)
+  if (!outer && !binding && !registryBinding) return 'Tool unavailable in this step. Request the current list with {}.'
   const schema = (tool, output) => JSON.stringify({
     name:tool.name,description:tool.description,parameters:tool.parameters,canonicalOutput:output,
   },null,2)
@@ -181,12 +189,15 @@ function reference(ctx, assembly, visible, agent, args, program, bindingSdk) {
     if (args.sdk) return outputMap ? outputMap+'\n\n'+bindingSdk : bindingSdk
     if (outputMap) parts.push('Return value inside run_code:\n'+outputMap)
     else parts.push('Request {name, sdk:true} for this binding\'s native program types.')
+  } else if (registryBinding) {
+    parts.push('Inside run_code (typescript): await tools['+JSON.stringify(args.name)+'](args). Pass one object.\n'+
+      [registryBinding.description,'Arguments: '+registryBinding.input,'Return type: '+registryBinding.output].filter(Boolean).join('\n'))
   } else if (args.sdk) {
     return 'No program executor SDK is available in this step.'
   }
   if (cuaNames.includes(args.name)) parts.push(cuaHelp())
   if (args.name === 'pwsh' && direct.has('pwsh')) parts.push(literalScriptHelp)
-  if (args.name === 'skill' && definition) {
+  if (args.name === 'skill' && (definition || registryBinding)) {
     const skills = currentSkills(agent)
     parts.push(skills.length ? ['Available skills:',...skills.map(entry => entry.name+' — '+entry.description)].join('\n') : 'No skills are listed in the current catalog.')
   }
@@ -208,13 +219,17 @@ async function singleBindingSdk(ctx, context, toolName) {
 }
 
 export function registerToolHelp(ctx) {
+  const registryApi = typeof ctx.tools.setRoot==='function'
+  const selected = model => model?.provider===selection.provider && model.model===selection.model
+  const offered = scope => scope===undefined || (typeof scope.model?.current==='function' && selected(scope.model.current()))
   const help = {name, description:usage, parameters, output:{
     schema:outputSchema, render:(_args,value)=>[{type:'text',text:value.text+
       (value.nextCursor ? '\nNext page cursor: '+value.nextCursor : '')}],
   }, async execute(args, exec) {
-    const {agent, toolSet, signal} = exec
-    const admitted = agent && toolSet?.view(agent)
-    if (admitted?.get(name) !== help)
+    const {agent, toolSet, toolStep, signal} = exec
+    const nativeAdmission = registryApi && exec.definition===help && agent && toolStep?.agent===agent && offered(agent)
+    const legacyAdmission = !registryApi && agent && toolSet?.view(agent)
+    if (!nativeAdmission && (!legacyAdmission || legacyAdmission.get(name)!==help))
       throw Error('Tool help requires an admitted Arena step.')
     if (!args || typeof args!=='object' || Array.isArray(args) ||
         Object.keys(args).some(key=>!Object.hasOwn(parameters.properties,key)) ||
@@ -223,22 +238,50 @@ export function registerToolHelp(ctx) {
         (args.guide!==undefined && (typeof args.guide!=='string' || args.name!==undefined || args.sdk===true)))
       throw Error('Use {}, {name}, {guide}, or {sdk:true}, optionally with a name for the SDK and a page cursor.')
     signal.throwIfAborted()
-    const context = {agent,scope:agent,session:agent.session,toolSet,signal,modelSelection:selection}
+    const context = {agent,scope:agent,session:agent.session,toolSet,toolStep,signal,modelSelection:selection}
     const assembly = await ctx.systemPrompt.assemble(context)
     signal.throwIfAborted()
-    const program = programToolRoutes(ctx,agent,toolSet,assembly.tools,assembly.sections)
+    const captured = nativeAdmission && programBindings(assembly.sections,toolStep)
+    const currentBindings = captured && await liveProgramBindings(ctx,agent,signal)
+    const bindings = new Map([...(captured || [])].filter(([tool,binding])=>sameBinding(binding,currentBindings?.get(tool))))
+    if (captured && args.sdk && (args.name===undefined || args.name==='run_code') && bindings.size!==captured.size)
+      throw Error('The set of admitted tools changed while preparing help. Request the current page again.')
+    const program = nativeAdmission
+      ? bindings.size ? {language:'typescript',names:[...bindings.keys()].sort()} : undefined
+      : programToolRoutes(ctx,agent,toolSet,assembly.tools,assembly.sections)
     const alias = args.guide?.startsWith('tool:') ? args.guide.slice(5) : undefined
     const query = alias && (assembly.tools.some(tool=>tool.name===alias || (alias===batchName && batchTools.has(tool.name))) || program?.names.includes(alias))
       ? {name:alias} : args
-    const bindingSdk = program?.names.includes(query.name) ? await singleBindingSdk(ctx,context,query.name) : undefined
+    const bindingSdk = !registryApi && program?.names.includes(query.name) ? await singleBindingSdk(ctx,context,query.name) : undefined
     signal.throwIfAborted()
+    if (nativeAdmission) {
+      if (!offered(agent) || !currentSection(assembly.sections,sectionName) ||
+          (exec.parent===undefined ? !toolStep.declares(help) || ctx.tools.get(name,agent)!==help : !bindings.has(name)))
+        throw Error('Tool help is no longer available in this step.')
+      const visible = new Map(toolStep.declarations.filter(tool=>ctx.tools.get(tool.name,agent)===tool).map(tool=>[tool.name,tool]))
+      const current = {...assembly,tools:assembly.tools.filter(tool=>visible.has(tool.name))}
+      return page(reference(ctx,current,visible,agent,query,program,bindingSdk,captured ? bindings : undefined), [args.name??null,args.guide??null,args.sdk===true], args.cursor)
+    }
     const visible = toolSet.view(agent)
     if (visible.get(name)!==help) throw Error('Tool help is no longer available in this step.')
-    if (visible.size !== admitted.size || [...admitted].some(([key, definition]) => visible.get(key) !== definition))
+    if (visible.size !== legacyAdmission.size || [...legacyAdmission].some(([key, definition]) => visible.get(key) !== definition))
       throw Error('The set of admitted tools changed while preparing help. Request the current page again.')
     return page(reference(ctx,assembly,visible,agent,query,program,bindingSdk), [args.name??null,args.guide??null,args.sdk===true], args.cursor)
   }}
-  ctx.tools.register(help,{when:({modelSelection})=>modelSelection.provider===selection.provider && modelSelection.model===selection.model})
+  if (registryApi) {
+    ctx.tools.include({
+      get(toolName,scope) { return toolName===name && offered(scope) ? help : undefined },
+      getAll(scope) { return offered(scope) ? [help] : [] },
+    })
+    ctx.on('system-prompt/assemble',async (_presentation,{scope,toolStep,modelSelection},next)=>{
+      const presentation = await next()
+      if (scope && toolStep?.agent===scope && selected(modelSelection) && offered(scope) &&
+          (toolStep.declares(help) || programBindings(presentation.sections,toolStep)?.has(name))) return presentation
+      return {...presentation,sections:presentation.sections.filter(section=>section.name!==sectionName)}
+    })
+  } else ctx.tools.register(help,{when:({modelSelection})=>selected(modelSelection)})
   ctx.systemPrompt.section({name:sectionName,order:ctx.systemPrompt.getSectionOrder('TOOLS_SDK'),interpolate:false,
-    text:({scope,toolSet})=>toolSet?.view(scope).get(name)===help ? marker : ''})
+    text:({scope,toolSet,toolStep,modelSelection})=> (registryApi
+      ? scope && toolStep?.agent===scope && selected(modelSelection) && offered(scope)
+      : toolSet?.view(scope).get(name)===help) ? marker : ''})
 }

@@ -84,6 +84,9 @@ class WindowsReleaseTests(unittest.TestCase):
                     path = Path(cwd, "node_modules", name, "package.json")
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text(json.dumps({"version": version}), encoding="utf-8")
+            elif command[0] == "node":
+                self.assertEqual(Path(env["ARENA_DSH_ALPHA3_PREFIX"]), Path(cwd))
+                self.assertEqual(Path(command[-1]).name, "alpha3-tools.test.mjs")
             else:
                 self.assertIn("--release-check", command)
                 self.assertEqual(Path(env["ARENA_DSH_PREFIX"]), Path(cwd))
@@ -133,7 +136,7 @@ class WindowsReleaseTests(unittest.TestCase):
                             self.assertEqual(packed, data)
                     runtime = {"package/windows-python/" + name for name in self.runtime_files}
                     self.assertEqual(installed, python_files | runtime | {
-                "package/package.json", "package/index.mjs", "package/provider.mjs", "package/tool-help.mjs",
+                "package/package.json", "package/index.mjs", "package/provider.mjs", "package/tool-help.mjs", "package/registry-sdk.mjs",
                 "package/incoming-audio.mjs",
                         "package/outgoing-image.mjs", "package/original-files.mjs", "package/original-files.client.js",
                         "package/pairing.mjs", "package/pairing.ps1",

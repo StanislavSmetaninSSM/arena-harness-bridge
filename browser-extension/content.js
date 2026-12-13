@@ -7,6 +7,8 @@
   const pendingMedia = new WeakMap();
   const pendingAudio = new WeakMap();
   const finalSettleMs = 900;
+  const replyStartLimitMs = 45000;
+  const verificationHeartbeatMs = 10000;
   const mediaSettleMs = 2400;
   const mediaIdleLimitMs = 120000;
   const mediaTailWaitMs = 12000;
@@ -34,6 +36,7 @@
     }
     const transcriptChanged = s.log.transcriptChanged && issue.kind === 'blocked' && issue.text === s.log.fault;
     s.problem = ArenaBridge.event(issue.kind, { text: issue.text, ...(job ? {job} : {}),
+      ...(issue.replyStartTimeout ? {replyStartTimeout:true} : {}),
       ...(transcriptChanged ? {transcriptChanged:true} : {}) });
     s.outbox.push(s.problem);
     s.log.fault = issue.text;
@@ -71,7 +74,7 @@
     s.capture=true;
     ArenaGeneratedImages.encode(artifact).then(images=>{
       if (s!==session || s.chat!==here() || s.departed || s.log.replyTo!==owner || s.log.fault) return;
-      const current=page.rows()[s.log.seen.length];
+      const current=page.rows(s)[s.log.seen.length];
       if (!current?.complete || current.siteId!==siteId || !sameImages(artifact,current.artifact)) return;
       s.pictures={owner,siteId,artifact,images};
       collect(s);
@@ -83,6 +86,7 @@
 
   function mediaReply(s,rows,state,index,log,publish) {
     const tail=rows.slice(index);
+    const generating = state.generating && !(tail.at(-1)?.networkMedia && tail.at(-1).complete);
     const requested=log.expectedImages;
     const first=tail[0];
     if (!log.replyTo || !first.nativeMessage || !first.siteId ||
@@ -97,7 +101,7 @@
         row.nativeQuestion || row.toolFrame ||
         rows.filter(other=>other.siteId===row.siteId).length!==1))
       return stop('Cannot verify the generated images belong to one Arena reply. Inspect the chat and reconnect.');
-    const artifact={images:[],sources:[]};
+    const artifact={images:[],sources:[],fallbackImages:[]};
     let pending=false;
     for (const row of tail) {
       const part=row.artifact;
@@ -106,6 +110,7 @@
       pending ||= !!part.pending && !part.progressOnly;
       artifact.images.push(...(part.images ?? []));
       artifact.sources.push(...(part.sources ?? []));
+      artifact.fallbackImages.push(...(part.images ?? []).map((_,i)=>part.fallbackImages?.[i]));
       if (part.pending && part.images?.length) {
         try { ArenaGeneratedImages.activate(part); }
         catch (error) { return stop(error.message); }
@@ -122,11 +127,11 @@
       batch.since=Date.now();
       if (!sameImages(batch.artifact,artifact)) batch.images=null;
     }
-    if (state.generating) batch.since=Date.now();
+    if (generating) batch.since=Date.now();
     const elapsed=Date.now()-batch.since;
     const observed=requested ? `${count} of ${requested} requested` : String(count);
     // A native shell can mount before its role or final content. Wait only while it is changing or active.
-    if (state.generating || tail.some(row=>!row.complete || row.role==='unknown')) {
+    if (generating || tail.some(row=>!row.complete || row.role==='unknown')) {
       if (elapsed<mediaIdleLimitMs) return null;
       return stop(`Arena stopped with ${observed} images visible and an unfinished reply. Inspect the chat and reconnect.`);
     }
@@ -183,7 +188,7 @@
   function audioReply(s,rows,state,index,log,publish) {
     const tail=rows.slice(index);
     if (!tail.some(row=>row.audioArtifact)) return undefined;
-    if (!log.replyTo || state.generating || !tail.at(-1)?.complete || tail.some(row=>row.role!=='assistant' ||
+    if (!log.replyTo || state.generating && !tail.at(-1)?.networkMedia || !tail.at(-1)?.complete || tail.some(row=>row.role!=='assistant' ||
         !row.nativeMessage || !row.siteId || row.toolFrame || nextAudioChoice(row))) return null;
     const key=audioShape(tail);
     const text=tail.map(row=>row.responseText ?? (s.questionAudioSeen?.siteId===row.siteId ? row.prose : row.text)).filter(Boolean);
@@ -193,10 +198,12 @@
       const shown=s.questionAudioSeen;
       if (shown?.siteId!==row.siteId) return [part];
       const fresh=part.sources.map((source,i)=>shown.sources.includes(source)?-1:i).filter(i=>i!==-1);
-      return [{...part,players:fresh.map(i=>part.players[i]),sources:fresh.map(i=>part.sources[i])}];
+      return [{...part,players:fresh.map(i=>part.players[i]),sources:fresh.map(i=>part.sources[i]),
+        fallbackPlayers:fresh.map(i=>part.fallbackPlayers?.[i])}];
     });
     const players=artifacts.flatMap(part=>part.players);
     const sources=artifacts.flatMap(part=>part.sources);
+    const fallbackPlayers=artifacts.flatMap(part=>part.players.map((_,i)=>part.fallbackPlayers?.[i]));
     if (s.audio?.owner!==log.replyTo || s.audio.key!==key)
       s.audio={owner:log.replyTo,key,since:Date.now()};
     const batch=s.audio;
@@ -212,7 +219,7 @@
     }
     if (!batch.capturing) {
       batch.capturing=true;
-      ArenaNativeQuestions.encodeAudio({players,sources}).then(audio=>{batch.audio=audio;},()=>{batch.failed=true;});
+      ArenaNativeQuestions.encodeAudio({players,sources,fallbackPlayers}).then(audio=>{batch.audio=audio;},()=>{batch.failed=true;});
     }
     return null;
   }
@@ -231,7 +238,7 @@
   function selectAudioChoice(s, pending, attemptPlayback) {
     return page.selectAudioChoice({...pending.wire,answer:pending.answer},pending.sources,()=>
       session===s && s.chat===here() && !s.departed && s.question===pending &&
-      !s.log.fault && !page.state().verification,attemptPlayback);
+      !s.log.fault && !page.state().verification,attemptPlayback,s);
   }
 
   function nativeQuestionTurn(s, rows, state) {
@@ -315,7 +322,8 @@
       if (gallery && interactive) event[audio?'choiceAudio':'choicePreviews']=candidate.previews;
       if (withAudio) event.questionAudio=candidate.previews;
       pending = s.question = {wire,event,origin,siteId:row.siteId,initialProse:row.prose,passive:!interactive,
-        audio,sources:gallery ? candidate.sources : undefined,questionSources:withAudio ? comparison.sources : undefined};
+        audio,sources:gallery ? candidate.sources : undefined,questionSources:withAudio ? comparison.sources : undefined,
+        network:!!card.network};
       unpublished.set(event,origin);
       s.outbox.push(event);
       return true;
@@ -400,7 +408,7 @@
   }
 
   function settleFinal(s,row) {
-    if (row?.complete && (row.nativeMessage || row.siteId?.startsWith('chat-message-'))) {
+    if (row?.complete && !row.streamReply && !row.networkMedia && (row.nativeMessage || row.siteId?.startsWith('chat-message-'))) {
       if (s.finalId!==row.siteId || s.finalText!==row.text || s.finalToolFrame!==row.toolFrame) {
         s.finalId=row.siteId;
         s.finalText=row.text;
@@ -417,6 +425,50 @@
     }
   }
 
+  function watchReplyStart(s,rows,oldIndex,events,state,offered) {
+    const sent = events.find(event=>event.kind==='sent' && event.job===s.log.waitingJob);
+    const echo = sent && rows[oldIndex];
+    const visible = s.retiredDeliveries && s.stream && offered?.receipt && echo?.lastLine===offered.receipt &&
+      echo.nativeMessage && echo.siteId?.startsWith('chat-message-') ? {chat:s.chat,
+        id:echo.siteId.slice('chat-message-'.length),selection:{after:s.stream.cursor,submission:offered.receipt}} : null;
+    const submission = echo?.networkSubmission || visible;
+    if (submission) s.replyStart = {job:sent.job,submission,phase:'accepted',since:Date.now(),
+      visibleOnly:!echo.networkSubmission,
+      draft:offered?.receipt ? offered.text+'\n\n'+offered.receipt : null};
+    const wait = s.replyStart;
+    if (!wait) return;
+    if (!s.log.waiting || s.log.waitingJob!==wait.job || s.log.fault) {
+      s.replyStart = null;
+      return;
+    }
+    const phase = page.submissionProgress(wait.submission);
+    const next = rows[s.log.seen.length];
+    const visibleReply = next?.role==='assistant' && next.nativeMessage && next.siteId &&
+      (next.text?.trim() || next.artifact || next.audioArtifact || next.nativeQuestion || next.generationHint) &&
+      rows.filter(row=>row.siteId===next.siteId).length===1;
+    if (phase==='started' || visibleReply) {
+      s.replyStart = null;
+      return;
+    }
+    if (phase==='dispatched' && wait.phase!=='dispatched') {
+      wait.phase = phase;
+      wait.since = Date.now();
+    }
+    if (Date.now()-wait.since < replyStartLimitMs) return;
+    const text = wait.phase==='dispatched'
+      ? 'Arena started processing this request, but no reply started within 45 seconds. The request was sent once.'
+      : wait.visibleOnly ? 'Arena displayed this request, but no matching reply started within 45 seconds. The request was sent once.'
+      : 'Arena accepted this request, but no processing start was observed within 45 seconds. The request was sent once.';
+    if (state.issue?.account) { suspend(s,state.issue,wait.job); return; }
+    if (s.supportsReplyStartRecovery) {
+      const retired = s.retiredDeliveries ??= new Map();
+      retired.set('chat-message-'+wait.submission.id,wait.submission.selection.submission);
+      suspend(s,{kind:'blocked',replyStartTimeout:true,text:text+' Send a new request to continue in this conversation.'},wait.job);
+    } else {
+      suspend(s,{kind:'blocked',text:text+' To start a new request, run /arena-reset and connect Arena again.'},wait.job);
+    }
+  }
+
   function collect(s,publishNativeFinal=false,outgoing=false,verifyEcho=false) {
     if (s !== session || !onOriginalRoute(s) || s.away || s.log.fault || s.publishingReply) return;
     const state = page.state();
@@ -427,15 +479,19 @@
     if (s.verificationSince != null) {
       const duration = Math.max(0, Date.now()-s.verificationSince);
       if (s.log.expected) s.log.expected.issued += duration;
+      if (s.replyStart) s.replyStart.since += duration;
       if (s.question?.clickedAt != null) s.question.clickedAt += duration;
       if (s.question?.confirmedAt != null) s.question.confirmedAt += duration;
       s.verificationSince = null;
       s.log.resumeAfterVerification();
     }
     if (state.issue && !state.issue.account) { suspend(s, state.issue); return; }
-    const rows=page.rows();
-    const scanState = {...state,outgoing,verifyEcho,identityRows:rows,historySource:(row,origin)=>page.historyReplySource?.(row,origin)};
+    const rows=page.rows(s);
+    const scanState = {...state,outgoing,verifyEcho,identityRows:rows,submissionStatus:s.submissionStatus,
+      historySource:(row,origin)=>page.historyReplySource?.(row,origin)};
     const oldIndex=s.log.seen.length;
+    const mediaIssue = rows.slice(oldIndex).find(row=>row.mediaError);
+    if (mediaIssue) { suspend(s,{kind:'blocked',text:mediaIssue.mediaError},s.log.waitingJob); return; }
     settleFinal(s,rows.slice(oldIndex).find(row=>row.role==='assistant'));
     if (s.passiveFollowupIndex===oldIndex && !s.log.waiting && !s.log.expected && rows[oldIndex]) {
       const tail=rows[oldIndex];
@@ -451,6 +507,7 @@
     if (nativeQuestionTurn(s,rows,scanState)) return;
     if (oldIndex!==s.log.seen.length) settleFinal(s,rows[s.log.seen.length]);
     // Keep a native final mutable until the tick can publish it after earlier events.
+    const offered = s.log.expected;
     const events = s.log.scan(rows, {...scanState,publishNativeFinal,captureSource:row=>page.captureReplySource?.(row),
       recoverReply:(row,delivery)=>page.recoverToolReply?.(row,delivery),
       media:(index,log)=>{
@@ -494,6 +551,7 @@
       s.settling = true;
       s.settleField = null;
     }
+    watchReplyStart(s,rows,oldIndex,events,state,offered);
     const expected=s.log.expected;
     if (expected && Date.now() - expected.issued > 15000) {
       if (state.issue?.account) { suspend(s,state.issue,expected.job); return; }
@@ -510,6 +568,9 @@
     if (s.log.fault) return s.log.fault;
     if (s.log.historyChangedAt != null) return 'Waiting for Arena to restore the conversation history.';
     if (s.log.expected) return 'Waiting for the sent message to appear.';
+    if (s.replyStart) return s.replyStart.phase==='dispatched'
+      ? 'Arena is processing the request. Waiting for the reply to start.'
+      : 'Arena accepted the request. Waiting for processing to start.';
     if (s.imageWait) return 'Waiting for the native generated image from this Arena reply.';
     if (s.media) return 'Waiting for the Arena image batch and final reply.';
     if (s.audio) return 'Waiting for the Arena audio files.';
@@ -537,27 +598,32 @@
   function recoveryHistory(s) {
     if (session !== s || prepared || s.departed || s.chat !== here()) return null;
     const state = page.state();
-    if (!state.ready && !(state.reviewAction && !state.value && !state.upload && !state.issue &&
+    const ownedDraft = s.problem?.replyStartTimeout && state.idle && !state.upload && state.value &&
+      state.value === s.replyStart?.draft ? state.value : null;
+    if (!state.ready && !ownedDraft && !(state.reviewAction && !state.value && !state.upload && !state.issue &&
         !state.generating && !state.verification)) return null;
-    const rows = page.rows(), ids = rows.map(row => row.siteId).filter(Boolean);
+    const rows = s.problem?.replyStartTimeout ? page.rows().filter(row=>!ArenaBridge.retiredDelivery(row,s.retiredDeliveries)) : page.rows(s);
+    const ids = rows.map(row => row.siteId).filter(Boolean);
     const last = rows.at(-1);
     if (last?.role !== 'assistant' || !last.complete || !(last.text || last.artifact || last.imageChoices?.length) ||
         (last.nativeQuestion && !['answered','closed','dismissed','failed'].includes(last.nativeQuestion.status)) ||
         last.imageChoices?.some(choice => !['selected','skipped'].includes(choice.status)) ||
         new Set(ids).size !== ids.length ||
         rows.some(row => !['user','assistant'].includes(row.role))) return null;
-    return {rows, ready:state.ready};
+    return {rows, ready:state.ready, ownedDraft};
   }
 
   async function recoverTranscript(s) {
-    if (!s.problem?.transcriptChanged || !recoveryHistory(s)) return;
+    if ((!s.problem?.transcriptChanged && !s.problem?.replyStartTimeout) || !recoveryHistory(s)) return;
     const id = s.problem.id;
     const response = await rpc(s,'poll',{ready:false,recoverTranscript:id});
     const current = response.recoverTranscript === true && recoveryHistory(s);
     if (!current) return;
-    if (!current.ready) { page.continueWork(); return; }
+    if (current.ownedDraft) { page.clearOwnedDraft(current.ownedDraft); return; }
+    if (!current.ready) { page.continueWork({session:s}); return; }
     // Consume the current history passively. Only a later poll can lease the new Desktop message.
-    session = {chat:s.chat,binding:s.binding,recoveredTranscript:id,log:new ArenaBridge.Transcript(current.rows),outbox:[]};
+    session = {chat:s.chat,binding:s.binding,recoveredTranscript:id,retiredDeliveries:s.retiredDeliveries,
+      log:new ArenaBridge.Transcript(current.rows),outbox:[]};
     status = 'Ready.';
   }
 
@@ -578,11 +644,13 @@
   function originalHistory(s) {
     if (session!==s || s.chat!==here() || !s.away || s.departed || s.problem || s.log.fault || s.returnIssue) return null;
     // The original URL can return before React replaces the other chat's DOM.
-    const ids=page.rowIds(), seen=s.log.seen;
+    const nativeIds=page.rowIds(), seen=s.log.seen;
+    const history=s.retiredDeliveries ? recoveryHistory(s) : null;
+    const ids=history ? history.rows.map(row=>row.siteId) : nativeIds;
     if (!ids.length || ids.length!==seen.length || new Set(ids).size!==ids.length ||
-        !ids.every((id,index)=>id && id===seen[index].siteId)) return null;
-    const history=recoveryHistory(s);
-    return history?.ready ? history.rows : null;
+        !ids.every((id,index)=>id && id===seen[index].siteId && nativeIds.filter(value=>value===id).length===1)) return null;
+    const snapshot=history ?? recoveryHistory(s);
+    return snapshot?.ready ? snapshot.rows : null;
   }
 
   async function tick() {
@@ -620,11 +688,20 @@
       const observed = page.state();
       status = messageStatus(s, observed);
       if (observed.verification) {
-        if (s.lastNote !== status) {
-          await rpc(s,'event',{event:ArenaBridge.event('busy',{text:status})});
+        s.verificationReported = true;
+        if (s.verificationReportAt == null || Date.now()-s.verificationReportAt >= verificationHeartbeatMs) {
+          await rpc(s,'event',{event:ArenaBridge.event('busy',{text:status,verificationRequired:true})});
+          s.verificationReportAt = Date.now();
           s.lastNote = status;
         }
         return;
+      }
+      if (s.verificationReported) {
+        await rpc(s,'event',{event:ArenaBridge.event('busy',{text:status,verificationRequired:false})});
+        s.verificationReported = false;
+        s.verificationReportAt = null;
+        if (s !== session || !onOriginalRoute(s) || page.state().verification) return;
+        s.lastNote = status;
       }
       if (!s.log.fault && s.log.historyChangedAt != null) return;
       changed(s, status);
@@ -634,7 +711,7 @@
         const next = s.outbox[0];
         const question=s.question;
         if (next.questionAudio && question?.event===next && question.dispatched) {
-          const current=page.rows()[s.log.seen.length];
+          const current=page.rows(s)[s.log.seen.length];
           if (current?.nativeQuestion?.status!=='active' || !ArenaBridge.sameQuestion(question.wire,current.nativeQuestion) ||
               !sameSources(question.questionSources,current.audioArtifact?.sources)) {
             s.outbox.shift();
@@ -644,13 +721,13 @@
           }
         }
         const media=pendingMedia.get(next);
-        if (media && mediaShape(page.rows().slice(media.index))!==media.key) {
+        if (media && mediaShape(page.rows(s).slice(media.index))!==media.key) {
           s.outbox.shift();
           suspend(s,{kind:'blocked',text:'The generated images changed before delivery. Inspect the original Arena reply.'},media.job);
           continue;
         }
         const audio=pendingAudio.get(next);
-        if (audio && audioShape(page.rows().slice(audio.index,audio.end))!==audio.key) {
+        if (audio && audioShape(page.rows(s).slice(audio.index,audio.end))!==audio.key) {
           delete next.audio;
           next.text=[next.text,'The Arena audio changed before delivery. Open the audio in the original Arena conversation.']
             .filter(Boolean).join('\n\n');
@@ -662,7 +739,7 @@
           if (s.log.historyChangedAt != null) return;
           // Retrying an unacknowledged event can be its first successful publication.
           if (next.toolFrame) {
-            const rows = page.rows();
+            const rows = page.rows(s);
             const current = !s.log.fault && !s.log.expected && s.log.currentCommand(next,rows) &&
               !s.outbox.some(event => event.kind==='user' || event.kind==='sent');
             if (next.toolSource !== undefined && (!current || !page.confirmToolReply(rows.at(-1),s.log.replyRows.get(next)))) {
@@ -708,7 +785,7 @@
         suspend(s,state.issue);
         return;
       }
-      if (state.review && !s.question && guard(s, count) && page.continueWork()) return;
+      if (state.review && !s.question && guard(s, count) && page.continueWork({session:s})) return;
       if (s.settling) {
         if (!state.ready) s.settleField = null;
         else if (s.settleField !== state.field) { s.settleField = state.field; s.settleSince = Date.now(); }
@@ -718,10 +795,11 @@
       const nativeQuestionClosed = Boolean(nativeQuestionId && s.question.closed);
       const ready = !s.question && state.ready && !s.settling && !s.log.waiting && !s.log.expected && !s.log.pendingRows;
       const { job, context, supportsNativeQuestions, supportsImageChoices, supportsAudioChoices, supportsAudioQuestions,
-        nativeQuestionClosed:closedId } = await rpc(s, 'poll', {
+        supportsReplyStartRecovery, nativeQuestionClosed:closedId } = await rpc(s, 'poll', {
         ready, supportsPngBatch:true, supportsFiles:true, supportsNativeQuestions:true, nativeQuestionId, nativeQuestionClosed
       });
       if (session !== s || prepared) return;
+      s.supportsReplyStartRecovery = supportsReplyStartRecovery === true;
       s.supportsNativeQuestions = supportsNativeQuestions === true;
       s.supportsImageChoices = supportsImageChoices === true;
       s.supportsAudioChoices = supportsAudioChoices === true;
@@ -745,6 +823,7 @@
               !pending.wire.options.includes(answer.answer) || composer.issue || composer.verification || composer.value || composer.upload)
             throw Error('Cannot deliver the answer to the original active Arena question.');
           pending.answerJob=job.id; pending.answer=answer.answer; pending.clickedAt=Date.now();
+          if (pending.network || s.retiredDeliveries) pending.networkCursor=page.streamCursor();
           try {
             if (pending.audio) {
               const clicked=await selectAudioChoice(s,pending,true);
@@ -754,7 +833,7 @@
                   text:'Arena requires playback of the chosen voice in its browser tab.'}));
               }
             }
-            else if (pending.sources) page.selectImageChoice(answer,pending.sources);
+            else if (pending.sources) page.selectImageChoice(answer,pending.sources,s);
             else page.selectNativeAnswer(answer);
           }
           catch (error) { suspend(s,{kind:'blocked',text:error.message},job.id); return; }
@@ -765,10 +844,12 @@
         if (!ready || s.manual || !guard(s, count)) throw Error('Browser received another turn before submission.');
         const outgoing = ArenaBridge.delivery(job.text, job.id);
         await page.submit({...job,...outgoing}, '', verifySource => guard(s,count,verifySource),
-          () => {
-            s.passiveFollowupIndex=null;s.log.expect(job.id, job.text, null, outgoing.receipt);
+          cursor => {
+            s.passiveFollowupIndex=null;
+            trackStream(s,cursor,outgoing.receipt);
+            s.log.expect(job.id, job.text, null, outgoing.receipt);
           }, null, true, () => session===s && !prepared && !s.departed && s.chat===here() && s.problem?.transcriptChanged,
-          (index,offset) => rpc(s,'fileChunk',{job:job.id,index,offset}));
+          (index,offset) => rpc(s,'fileChunk',{job:job.id,index,offset}), s);
       } catch (error) {
         if (s.problem || error.kind || 'nativeAnswer' in job) suspend(s, s.problem || {kind:error.kind||'blocked',text:error.message},job.id);
         else if (s.log.expected) s.outbox.push(...s.log.fail(error.message));
@@ -864,12 +945,21 @@
     s.context = context?.id && typeof context.text === 'string' && context.text && context.id !== s.appliedContext ? context : null;
   }
 
+  function trackStream(s, cursor, receipt) {
+    s.replyStart = null;
+    s.mediaFollowup = null;
+    s.stream = Number.isSafeInteger(cursor) ? {cursor,receipt} : null;
+  }
+
   async function submitBrowser(s, draft, text, count, retained) {
     const context = s.context;
     const full = context ? context.text + '\n\n' + text : text;
     const outgoing = ArenaBridge.delivery(full);
     await page.submit(outgoing, draft, verifySource => guard(s,count,verifySource),
-      () => s.log.expect(null, full, context?.id, outgoing.receipt, draft), retained);
+      cursor => {
+        trackStream(s,cursor,outgoing.receipt);
+        s.log.expect(null, full, context?.id, outgoing.receipt, draft);
+      }, retained);
     collect(s);
   }
 

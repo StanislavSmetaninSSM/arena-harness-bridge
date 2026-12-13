@@ -294,7 +294,7 @@ const ArenaBridge = (() => {
       const row = rows[index], old = this.seen[index];
       if (receipt.origin && receipt.command)
         return row.complete && row.nativeMessage && row.role === 'assistant' && row.siteId === receipt.siteId &&
-          row.visibleToolMarker && uniqueRow(rows,row);
+          (row.streamReply || row.visibleToolMarker) && uniqueRow(rows,row);
       return row.complete && !changedField(old,row) && (row.siteId || row.domKey === old.domKey) && uniqueRow(rows,row);
     }
 
@@ -364,7 +364,8 @@ const ArenaBridge = (() => {
     }
 
     scan(rows, { generating, media, publishNativeFinal = true, historyOnly = false,
-      captureSource, historySource, recoverReply, outgoing = false, verifyEcho = false, identityRows = rows }) {
+      captureSource, historySource, recoverReply, outgoing = false, verifyEcho = false, identityRows = rows,
+      submissionStatus }) {
       if (this.fault) return [];
       const latest = outgoing ? this.seen.findLastIndex(old=>old.role==='assistant') : -1;
       const latestEcho = verifyEcho ? this.seen.findLastIndex(old=>old.role==='user') : -1;
@@ -374,7 +375,8 @@ const ArenaBridge = (() => {
         ids.add(row.siteId);
       }
       for (const [i,old] of this.seen.entries()) {
-        const field = historyField(old,rows[i],duplicateIds,historySource,i===latest,i===latestEcho);
+        const verifyStream = verifyEcho && i===this.seen.length-1 && rows[i]?.streamReply;
+        const field = historyField(old,rows[i],duplicateIds,historySource,i===latest || verifyStream,i===latestEcho);
         if (!field) continue;
         if (this.verificationRecovery && field === 'presence') {
           if (this.waitForVerificationRow()) return [];
@@ -413,7 +415,7 @@ const ArenaBridge = (() => {
           const samePreview = field === 'text' && recoverReply && pending.nativeMessage && candidate?.nativeMessage &&
             pending.siteId && pending.siteId === candidate.siteId && candidate === rows.at(-1) &&
             uniqueRow(identityRows,candidate,this.seen);
-          if (samePreview && (generating || !publishNativeFinal || !candidate.complete)) {
+          if (samePreview && (generating && !candidate.streamReply || !publishNativeFinal || !candidate.complete)) {
             this.pendingRows = true;
             return [];
           }
@@ -468,6 +470,7 @@ const ArenaBridge = (() => {
         let receipt, submittedSource, pendingProof;
         if (row.role === 'user') {
           if (this.expected?.receipt) {
+            if (submissionStatus) break;
             if (!uniqueRow(identityRows,row) || row.lastLine !== this.expected.receipt) {
               // The bubble can mount before its final paragraph. Stop at this
               // row until it settles, another turn appears, or the timer expires.
@@ -511,7 +514,7 @@ const ArenaBridge = (() => {
             media?.(i,this) : undefined;
           if (result === null) break;
           if (result === undefined) {
-            if (generating || !row.complete || row.audioArtifact ||
+            if (generating && !row.streamReply || !row.complete || row.audioArtifact ||
                 row.artifactsPending && !(row.artifact?.progressOnly && reportedFailure)) break;
             if (this.expectsImage && !row.images?.length && !allowTool && !reportedFailure && !row.nativeSourceRejected) break;
           } else end = result.end;
@@ -563,7 +566,12 @@ const ArenaBridge = (() => {
       return output;
     }
   }
-  return { conversation, awayAgentRoute, event, delivery, pairingSettlement, Transcript, validQuestion, sameQuestion, confirmedQuestion,
+  function retiredDelivery(row, deliveries) {
+    return deliveries?.has(row.siteId) || row.role==='user' && row.lastLine &&
+      deliveries && [...deliveries.values()].includes(row.lastLine);
+  }
+
+  return { conversation, awayAgentRoute, event, delivery, pairingSettlement, retiredDelivery, Transcript, validQuestion, sameQuestion, confirmedQuestion,
     imageUnavailable, maxGeneratedImages };
 })();
 

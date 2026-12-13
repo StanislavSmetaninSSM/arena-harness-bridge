@@ -109,6 +109,7 @@ class ExtensionHandler(BaseHTTPRequestHandler):
                 result = {"job":job, "queued":job is None and not body.get("nativeQuestionId") and db.eligible(body.get("supportsPngBatch")),
                           "lease":db.lease(),"context":db.context(),"supportsNativeQuestions":db.supports_native_questions,
                           "supportsImageChoices":getattr(db, "supports_image_choices", False),
+                          "supportsReplyStartRecovery":getattr(db, "supports_reply_start_recovery", False),
                           "supportsAudioChoices":db.supports_audio_choices,
                           "supportsAudioQuestions":db.supports_audio_questions}
                 if closure is not None:

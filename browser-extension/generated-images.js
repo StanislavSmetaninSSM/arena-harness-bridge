@@ -4,6 +4,8 @@ const ArenaGeneratedImages = (() => {
   const cardSelector = '.bg-surface-primary.rounded-xl.border.w-full > .px-3.pb-3 > .flex.flex-col.gap-2 > div.my-1';
   const exclude = '.prose,.markdown,pre,code,blockquote,[contenteditable="true"],.chat-user,.group.items-end,.group.self-end';
   const maxBytes = 8 * 1024 ** 2;
+  const imageTypes = new Set(['image/png','image/jpeg','image/webp','image/gif','image/avif']);
+  const casPath = /^\/api\/chat\/workspace\/cas\/user\/([\w-]{43})$/;
   const loading = new WeakMap();
 
   function source(img) {
@@ -13,6 +15,40 @@ const ArenaGeneratedImages = (() => {
     try { url = new URL(value,img.ownerDocument.baseURI); } catch { return ''; }
     if (!['https:','blob:'].includes(url.protocol) || url.origin !== img.ownerDocument.location.origin || url.username || url.password) return '';
     return url.href;
+  }
+
+  function resource(hash, doc = document) {
+    return typeof hash === 'string' && /^[\w-]{43}$/.test(hash) ?
+      new URL('/api/chat/workspace/cas/user/'+hash,doc.location.href).href : '';
+  }
+
+  function hash(url, doc = document) {
+    if (!url) return;
+    try {
+      const parsed = new URL(url,doc.baseURI);
+      if (parsed.origin === doc.location.origin && !parsed.username && !parsed.password)
+        return casPath.exec(parsed.pathname)?.[1];
+    } catch {}
+  }
+
+  async function readResource(url, types, limit) {
+    if (!hash(url)) throw Error('Invalid Arena media resource.');
+    const response = await fetch(url,{credentials:'same-origin',redirect:'error',signal:AbortSignal.timeout(15000)});
+    const mediaType = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+    if (!response.ok || !response.body || !types.has(mediaType) || Number(response.headers.get('content-length'))>limit)
+      throw Error('Arena did not return readable media within the transfer limit.');
+    const reader = response.body.getReader(), chunks = [];
+    try {
+      for (;;) {
+        const {done,value} = await reader.read();
+        if (done) break;
+        limit -= value.length;
+        if (limit < 0) throw Error('Arena media exceeds the transfer limit.');
+        chunks.push(value);
+      }
+    } finally { await reader.cancel().catch(()=>{}); }
+    if (!chunks.length) throw Error('Arena returned an empty media file.');
+    return new Blob(chunks,{type:mediaType});
   }
 
   function displayed(el) {
@@ -108,15 +144,42 @@ const ArenaGeneratedImages = (() => {
     } finally { canvas.width=canvas.height=1; }
   }
 
+  async function networkPixels(resourceUrl, fallback, allowance) {
+    try {
+      const blob = await readResource(resourceUrl,imageTypes,maxBytes);
+      const viewer = new Image(), url = URL.createObjectURL(blob);
+      try {
+        viewer.src = url;
+        await viewer.decode();
+        if (viewer.naturalWidth < 16 || viewer.naturalHeight < 16) throw Error('Arena generated an unreadable image.');
+        return await pixels(viewer,allowance);
+      } finally { URL.revokeObjectURL(url); }
+    } catch (error) {
+      if (!fallback) throw error;
+      const resourceHash = hash(resourceUrl);
+      const valid = () => fallback.isConnected && fallback.naturalWidth >= 16 && fallback.naturalHeight >= 16 &&
+        resourceHash && hash(fallback.currentSrc || fallback.getAttribute('src'),fallback.ownerDocument) === resourceHash;
+      if (!valid()) throw error;
+      const result = await pixels(fallback,allowance);
+      if (!valid()) throw Error('Arena generated image changed before capture.');
+      return result;
+    }
+  }
+
   async function encode(artifact) {
     if (!artifact.images?.length || artifact.images.length > ArenaBridge.maxGeneratedImages) throw Error('Invalid generated image selection.');
     const wire=[];
     for (let i=0;i<artifact.images.length;i++) {
       const img=artifact.images[i];
+      const allowance = Math.floor(maxBytes/artifact.images.length);
+      if (typeof img === 'string' && img === artifact.sources[i]) {
+        wire.push(await networkPixels(img,artifact.fallbackImages?.[i],allowance));
+        continue;
+      }
       if (!img.isConnected || source(img)!==artifact.sources[i]) throw Error('Arena generated image changed before capture.');
-      wire.push(await pixels(img,Math.floor(maxBytes/artifact.images.length)));
+      wire.push(await pixels(img,allowance));
     }
     return wire;
   }
-  return {find,source,activate,encode};
+  return {find,source,resource,hash,readResource,activate,encode};
 })();

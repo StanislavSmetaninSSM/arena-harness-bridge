@@ -549,6 +549,12 @@ class Journal:
         """Let a specialized journal retire work after a confirmed history change."""
         return False
 
+    def retire_reply_start_timeout(self, data):
+        return False
+
+    def observe_verification(self, binding, required):
+        pass
+
     def event(self, data):
         with self.lock, self.sql:
             self.check(data)
@@ -557,6 +563,9 @@ class Journal:
                     or kind not in ("sent","uncertain","user","assistant","busy","blocked","limited")
                     or not isinstance(text, str) or len(text) > 180_000):
                 raise Problem("Invalid browser event")
+            required = data.get("verificationRequired")
+            if "verificationRequired" in data and (kind != "busy" or job is not None or type(required) is not bool):
+                raise Problem("Invalid Arena verification status")
             prior = self.one("SELECT kind FROM events WHERE id=?", (id,))
             tool_source = data.get("toolSource")
             if "toolSource" in data and (kind != "assistant" or data.get("toolFrame") is not True
@@ -591,11 +600,18 @@ class Journal:
                     raise Problem("Invalid Arena voice playback status")
                 self.require_voice_playback(data["binding"], job)
             self.sql.execute("INSERT INTO events VALUES(?,?,?)", (id, kind, text))
+            if data.get("replyStartTimeout") is True:
+                if kind != "blocked" or data.get("transcriptChanged") is True:
+                    raise Problem("A reply start timeout must be a scoped blocked event")
+                if self.retire_reply_start_timeout(data):
+                    return
             if data.get("transcriptChanged") is True:
                 if kind != "blocked":
                     raise Problem("A transcript change must be a blocked event")
                 if self.stop_changed_transcript(data):
                     return
+            if required is not None:
+                self.observe_verification(data["binding"], required)
             if job and kind in ("sent", "uncertain", "blocked", "limited") and self.discard_delivery_update(job):
                 self.sql.execute("UPDATE events SET kind='discarded',text=? WHERE id=?",
                                  ("Ignored a delivery update after a newer Arena turn", id))

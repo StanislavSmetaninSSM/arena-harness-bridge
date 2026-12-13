@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { win32 } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { liveProgramBindings, programBindings, sameBinding } from './registry-sdk.mjs'
 import { z } from 'zod'
 import { fileMetadata, selectedFileRefs, stageFiles } from './original-files.mjs'
 import { outgoingPng } from './outgoing-image.mjs'
@@ -186,15 +187,15 @@ export class ArenaAdapter extends LlmAdapter {
     this.galleryProjection = ctx.sessionProjections?.register?.(galleryProjection)
     // The model request carries the turn signal and outer schemas. The loop
     // supplies the step's live, revocable tool set when it assembles that request.
-    ctx.on?.('system-prompt/assemble', async (assembly, {scope,agent,signal,toolSet,modelSelection}, next) => {
+    ctx.on?.('system-prompt/assemble', async (assembly, {scope,agent,signal,toolSet,toolStep,modelSelection}, next) => {
       // Harness restores a registered complete prompt after all listeners return.
       const complete = assembly.sections.some(section=>section.complete === true)
       const presentation = await next()
-      if (scope === agent && agent && signal && toolSet &&
+      if (scope === agent && agent && signal && (toolSet || toolStep?.agent===agent) &&
           modelSelection?.provider === route && modelSelection.model === model.id) {
         // Only retain the two executor sections used to identify the program route.
         const sections = complete ? [] : presentation.sections.filter(section=>section.name==='tools:sdk' || section.name==='tools:ptc-only')
-        this.toolSteps.set(signal,{agent,toolSet,sections})
+        this.toolSteps.set(signal,{agent,toolSet,toolStep,sections})
       }
       return presentation
     })
@@ -205,13 +206,27 @@ export class ArenaAdapter extends LlmAdapter {
     if (step && !options.signal.aborted && step.agent.session.id === options.sessionId) return step
   }
 
-  questionAdmission(options) {
+  async questionAdmission(options) {
     const step = this.toolStep(options)
-    if (step) return step.toolSet.view(step.agent).has('ask_user_question')
+    if (!step) return
+    if (!step.toolStep) return step.toolSet.view(step.agent).has('ask_user_question')
+    if (step.toolStep.declarations.some(tool=>tool.name==='run_code')) {
+      const captured = programBindings(step.sections,step.toolStep)?.get('ask_user_question')
+      if (!captured) return false
+      const current = await liveProgramBindings(this.ctx,step.agent,options.signal)
+      return sameBinding(captured,current?.get('ask_user_question'))
+    }
+    const question = this.ctx.tools.get('ask_user_question',step.agent)
+    return !!question && step.toolStep.declares(question)
   }
 
-  admitsGalleryProgram(options) {
-    return this.questionAdmission(options) === true && this.ctx.get?.('ptcRuntime')?.language === 'typescript'
+  programRoutes(options) {
+    const step = this.toolStep(options)
+    return step && programToolRoutes(this.ctx,step.agent,step.toolSet,options.tools,step.sections,step.toolStep)
+  }
+
+  async admitsGalleryProgram(options) {
+    return this.ctx.get?.('ptcRuntime')?.language === 'typescript' && await this.questionAdmission(options) === true
   }
 
   recordShellResult(exec, result) {
@@ -247,10 +262,9 @@ export class ArenaAdapter extends LlmAdapter {
     const skills = (catalog?.source.entries ?? []).map(({ name, description }) => ({ name, description }))
     const request = { requestId, sessionId: options.sessionId, text: '', tools, skills }
     if (tools.some(tool => tool.name === 'arena_tool_help')) request.toolHelpDirect = hasHelpHint(options.messages)
-    if (tools.some(tool => tool.name === 'run_code') && this.admitsGalleryProgram(options)) request.galleryViaCode = true
-    const step = this.toolStep(options)
-    if (step && tools.some(tool => tool.name === 'run_code')) {
-      const program = programToolRoutes(this.ctx,step.agent,step.toolSet,tools,step.sections)
+    if (tools.some(tool => tool.name === 'run_code') && await this.admitsGalleryProgram(options)) request.galleryViaCode = true
+    if (tools.some(tool => tool.name === 'run_code')) {
+      const program = this.programRoutes(options)
       if (program) request.programToolRoutes = program
       if (program?.names.includes('arena_tool_help') && hasHelpHint(options.messages)) {
         request.toolHelpProgram = program.language
@@ -327,6 +341,8 @@ export class ArenaAdapter extends LlmAdapter {
     const address = { id: request.requestId, sessionId: request.sessionId }
     let reply
     let playbackNotice = false
+    let verificationActive = false
+    let progressBlocks = 0
     signal?.throwIfAborted()
     // Older companions expand every delivery with native schemas and Computer Use instructions.
     const setup = await this.companion.rpc('setup')
@@ -346,7 +362,7 @@ export class ArenaAdapter extends LlmAdapter {
           throw error
         }
       }
-      if (this.questionAdmission(options) === false) {
+      if (await this.questionAdmission(options) === false) {
         delete request.galleryViaCode
         request.tools = request.tools.filter(tool=>tool.name !== 'ask_user_question')
       }
@@ -357,12 +373,26 @@ export class ArenaAdapter extends LlmAdapter {
         const status = await this.companion.rpc('status', address)
         if (status.state === 'done') { reply = status.reply; break }
         if (!['queued', 'waiting'].includes(status.state)) throw Error(status.error || `Arena request ${status.state}`)
-        if (status.voicePlaybackRequired === true && !playbackNotice) {
+        const notices = []
+        if (status.verificationRequired === true && !verificationActive) {
+          verificationActive = true
+          notices.push('Arena ждёт проверки в Chrome. Пройдите её в привязанной вкладке. Desktop продолжит ждать ответ на этот запрос.')
+        } else if (status.verificationRequired !== true && verificationActive) {
+          verificationActive = false
+          notices.push(status.verificationRequired === false
+            ? 'Пауза проверки в Chrome снята. Продолжаю исходный запрос.'
+            : 'Не удалось подтвердить статус проверки Arena. Проверьте привязанную вкладку Chrome.')
+        }
+        if (!verificationActive && status.voicePlaybackRequired === true && !playbackNotice) {
           playbackNotice = true
-          const block = {type:'text',text:'Play the chosen voice sample in the original Arena tab. Desktop will apply your choice when Arena enables it.'}
-          yield {type:'block-start',index:0,blockType:'text'}
-          yield {type:'text-delta',index:0,text:block.text}
-          yield {type:'block-end',index:0,block}
+          notices.push('Play the chosen voice sample in the original Arena tab. Desktop will apply your choice when Arena enables it.')
+        }
+        for (const text of notices) {
+          const index = progressBlocks++
+          const block = {type:'text',text}
+          yield {type:'block-start',index,blockType:'text'}
+          yield {type:'text-delta',index,text}
+          yield {type:'block-end',index,block}
         }
         await delay(this.pollMs, undefined, { signal })
       }
@@ -428,8 +458,8 @@ export class ArenaAdapter extends LlmAdapter {
           const previews = await storeGeneratedImages(this.ctx, reply.previews, signal)
           previews.forEach((image,index) => blocks.push({type:'text',text:labels[index]}, image))
         }
-        if (name && (!request.tools.some(tool => tool.name === name) || this.questionAdmission(options) === false)) {
-          if (request.galleryViaCode && this.admitsGalleryProgram(options)) {
+        if (name && (!request.tools.some(tool => tool.name === name) || await this.questionAdmission(options) === false)) {
+          if (request.galleryViaCode && await this.admitsGalleryProgram(options)) {
             const payload = {questions:[{id:question.id,question:question.question,options:choices.map(({label})=>({label}))}]}
             name = 'run_code'
             args = {description:audioQuestion ? audioQuestionProgramDescription :
@@ -444,7 +474,7 @@ export class ArenaAdapter extends LlmAdapter {
       if (name) blocks.push({ type:'tool-call', id:'arena_' + address.id, name, arguments:JSON.stringify(args) })
     } else throw Error('Invalid reply or tool outside the active DSH profile')
     for (const [offset, block] of blocks.entries()) {
-      const index = offset + Number(playbackNotice)
+      const index = offset + progressBlocks
       signal?.throwIfAborted()
       yield { type:'block-start', index, blockType:block.type }
       if (block.type === 'text') yield { type:'text-delta', index, text:block.text }

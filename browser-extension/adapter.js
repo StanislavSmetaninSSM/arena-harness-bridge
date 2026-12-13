@@ -15,6 +15,7 @@ const ArenaPage = (() => {
   const analysisPanel = '[data-state="closed"]:has(' + analysisBody + '),[data-state="open"]:has(' + analysisBody + ')';
   const nativeReplyContent = ':scope > .bg-surface-primary.rounded-xl.border.w-full > .px-3.pb-3 > .flex.flex-col.gap-2';
   const nativeFinalBody = nativeReplyContent + ' > .prose.prose-base.body-base';
+  const submissionFallbackMs = 2500;
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   const visible = el => el.isConnected && el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) && el.getClientRects().length;
   const visibleOutput = el => !el.closest('[hidden],[inert],[aria-hidden="true" i]') && visible(el) &&
@@ -578,6 +579,26 @@ const ArenaPage = (() => {
     return result;
   }
 
+  function readStream(doc, chat, fields) {
+    const nonce = crypto.randomUUID();
+    let result;
+    const receive = event => {
+      if (event.target !== doc || typeof event.detail !== 'string' || event.detail.length > 1080200) return;
+      try {
+        const answer = JSON.parse(event.detail);
+        if (answer.nonce !== nonce) return;
+        result = result ? {status:'conflict'} : answer;
+      } catch {}
+    };
+    doc.addEventListener('arena-harness-stream-result',receive);
+    try {
+      doc.dispatchEvent(new CustomEvent('arena-harness-query-stream',{
+        detail:JSON.stringify({nonce,chat:new URL(chat).pathname.split('/')[2],...fields})
+      }));
+    } finally { doc.removeEventListener('arena-harness-stream-result',receive); }
+    return result;
+  }
+
   function emptyNativeReply(node, successor, root) {
     const { agentTranscriptMessage, chatMessageId } = node.dataset;
     if (!successor || agentTranscriptMessage !== 'true' || !chatMessageId || node.id !== 'chat-message-' + chatMessageId ||
@@ -603,6 +624,12 @@ const ArenaPage = (() => {
     return explicitId && wrapperId !== 'chat-message-' + explicitId ? explicitId : wrapperId || null;
   }
 
+  function followsNativeMessage(next, previous) {
+    const dateId = /^chat-message-([a-f0-9]{8}-[a-f0-9]{4})-7[a-f0-9]{3}-/i;
+    const before = dateId.exec(previous)?.[1], after = dateId.exec(next)?.[1];
+    return !!before && !!after && after > before;
+  }
+
   class Page {
     constructor(doc) {
       this.doc = doc;
@@ -613,7 +640,230 @@ const ArenaPage = (() => {
       this.nextNodeId = 1;
     }
 
+    streamCursor() {
+      return readStream(this.doc,this.doc.location.href)?.cursor;
+    }
+
+    submissionProgress({chat,id,selection}) {
+      return readStream(this.doc,chat,{after:selection.after,dispatchFor:id})?.phase;
+    }
+
+    isolateRecoveredRows(rows,{log,chat,stream,mediaFollowup,retiredDeliveries,question}) {
+      const seen = new Set(log.seen.map(row=>row.siteId).filter(Boolean));
+      const echo = log.seen.at(-1);
+      const range = mediaFollowup ?? (stream && echo?.receipt===stream.receipt && echo.siteId?.startsWith('chat-message-') ?
+        {after:stream.cursor,inputId:echo.siteId.slice('chat-message-'.length)} : null);
+      const choiceRange = question?.answerJob && Number.isSafeInteger(question.networkCursor) &&
+        question.siteId?.startsWith('chat-message-') ? {after:question.networkCursor,
+          inputId:readStream(this.doc,chat,{after:question.networkCursor,
+            choiceFor:question.siteId.slice('chat-message-'.length)})?.inputId} : null;
+      return rows.filter(row=>{
+        if (ArenaBridge.retiredDelivery(row,retiredDeliveries)) return false;
+        if (row.role==='user' || seen.has(row.siteId)) return true;
+        if (!log.waiting || !row.siteId?.startsWith('chat-message-')) return false;
+        const id = row.siteId.slice('chat-message-'.length);
+        return [range,choiceRange].some(proof=>proof?.inputId &&
+          readStream(this.doc,chat,{id,after:proof.after,inputFor:proof.inputId})?.matched === true);
+      });
+    }
+
+    projectStreamReplies(rows, session) {
+      if (session.retiredDeliveries) rows = this.isolateRecoveredRows(rows,session);
+      const projected = session.streamReplies ??= [];
+      for (const entry of projected) {
+        if (entry.row.networkSubmission) this.placeSubmission(rows,entry);
+        else {
+          if (entry.media) this.refreshMediaReply(rows,entry,session);
+          this.placeStreamReply(rows,entry);
+        }
+      }
+
+      const {log,stream,chat} = session;
+      session.submissionStatus = this.projectSubmission(rows,session,projected);
+      const echo = log.seen.at(-1);
+      const linked = stream && echo?.role === 'user' && echo.nativeMessage && echo.receipt && echo.receipt === stream.receipt &&
+        echo.siteId?.startsWith('chat-message-') && rows[log.seen.length-1]?.lastLine === echo.receipt;
+      const mediaRange = session.mediaFollowup ?? (linked ?
+        {after:stream.cursor,inputId:echo.siteId.slice('chat-message-'.length),anchor:echo.siteId} : null);
+      if (log.waiting && mediaRange) {
+        this.projectMediaReply(rows,session,projected,mediaRange);
+        if (session.mediaFollowup === mediaRange) this.projectMediaFollowup(rows,session,projected,mediaRange);
+      }
+      if (!stream || !log.waiting || log.expectsImage || session.question || !echo?.nativeMessage ||
+          echo.role !== 'user' || !echo.siteId?.startsWith('chat-message-') || !echo.receipt || echo.receipt !== stream.receipt ||
+          rows[log.seen.length-1]?.lastLine !== echo.receipt) return rows;
+      const selection = {after:stream.cursor,echo:echo.siteId.slice('chat-message-'.length),
+        ...(session.retiredDeliveries ? {exactInput:true} : {})};
+      const proof = readStream(this.doc,chat,selection);
+      if (proof?.origin !== 'stream' || typeof proof.id !== 'string' || typeof proof.source !== 'string' ||
+          !proof.source.trim() || proof.source.length > 180000) return rows;
+      const siteId = 'chat-message-' + proof.id;
+      const next = rows[log.seen.length];
+      if (log.seen.some(row=>row.siteId === siteId) || next && (next.role === 'user' || next.siteId !== siteId) ||
+          rows.length > log.seen.length + 1) return rows;
+      const parsed = log.commandDelivery ? originalToolReply(proof.source) : {responseText:proof.source};
+      const row = {...parsed,role:'assistant',siteId,nativeMessage:true,complete:true,
+        text:proof.source,copiedMarkdown:proof.source,sourceOrigin:'stream',
+        streamReply:{chat,id:proof.id,selection}};
+      const reply = {row,echoId:echo.siteId};
+      if (this.placeStreamReply(rows,reply)) {
+        projected.push(reply);
+        session.stream = null;
+      }
+      return rows;
+    }
+
+    projectMediaReply(rows,session,projected,range) {
+      const proof = readStream(this.doc,session.chat,{after:range.after,mediaFor:range.inputId});
+      if (proof?.origin !== 'media' || !Array.isArray(proof.cards) || !Array.isArray(proof.images) ||
+          !Array.isArray(proof.audio) || typeof proof.source !== 'string' || typeof proof.id !== 'string') return;
+      const siteId = 'chat-message-' + proof.id;
+      if (projected.some(entry=>entry.row.siteId === siteId) || session.log.seen.some(row=>row.siteId === siteId)) return;
+      const entry = {row:{siteId},echoId:range.anchor,media:proof.id};
+      this.refreshMediaReply(rows,entry,session,proof);
+      if (this.placeStreamReply(rows,entry)) projected.push(entry);
+    }
+
+    projectMediaFollowup(rows,session,projected,range) {
+      const selection = {after:range.after,echo:range.inputId,exactInput:true};
+      const proof = readStream(this.doc,session.chat,selection);
+      if (proof?.origin !== 'stream' || !proof.source?.trim() || typeof proof.id !== 'string') return;
+      const siteId = 'chat-message-' + proof.id;
+      if (projected.some(entry=>entry.row.siteId === siteId) || session.log.seen.some(row=>row.siteId === siteId)) return;
+      const row = {role:'assistant',siteId,nativeMessage:true,complete:true,text:proof.source,
+        responseText:proof.source,copiedMarkdown:proof.source,sourceOrigin:'stream',streamReply:{chat:session.chat,id:proof.id,selection}};
+      const entry = {row,echoId:range.anchor,followup:true};
+      if (this.placeStreamReply(rows,entry)) projected.push(entry);
+    }
+
+    refreshMediaReply(rows, entry, session, proof = readStream(this.doc,session.chat,{mediaId:entry.media})) {
+      if (proof?.status === 'conflict') {
+        entry.row.mediaError = 'Arena supplied conflicting versions of the media reply.';
+        return;
+      }
+      if (proof?.status === 'incomplete') {
+        entry.row.complete = false;
+        for (const card of [...entry.row.imageChoices,...entry.row.audioChoices])
+          if (card.status === 'active') card.status = 'loading';
+        return;
+      }
+      if (proof?.origin !== 'media') return;
+      const {siteId} = entry.row;
+      const mounted = rows.find(row=>row.siteId === siteId);
+      const images = proof.images.map(hash=>ArenaGeneratedImages.resource(hash,this.doc));
+      const audio = proof.audio.map(hash=>ArenaGeneratedImages.resource(hash,this.doc));
+      const native = this.doc.getElementById(siteId);
+      const findFallback = (selector,hashes) => hashes.map(hash=>{
+        const nodes = native && all(native,selector).filter(node=>visibleOutput(node) &&
+          node.closest('[id^="chat-message-"]') === native && !node.closest('.prose,.markdown,pre,code,blockquote,form') &&
+          ArenaGeneratedImages.hash(node.currentSrc || node.getAttribute('src'),this.doc) === hash);
+        return nodes?.length === 1 ? nodes[0] : undefined;
+      });
+      const imageChoices = [], audioChoices = [];
+      const pending = session.question;
+      for (const part of proof.cards) {
+        const voice = part.kind === 'audio';
+        const collection = voice ? audioChoices : imageChoices;
+        const id = siteId + (voice ? '/voice-choice/' : '/image-choice/') + part.callId;
+        const sources = part.hashes.map(hash=>ArenaGeneratedImages.resource(hash,this.doc));
+        if (!sources.length || sources.some(url=>!url)) continue;
+        const options = sources.map((_,i)=>(voice ? 'Voice Sample ' : 'Image ') + (i+1)).concat('Skip');
+        const legacy = (voice ? mounted?.audioChoices : mounted?.imageChoices)?.[collection.length];
+        const legacyHashes = legacy?.sources?.map(url=>ArenaGeneratedImages.hash(url,this.doc));
+        const legacyIndex = legacyHashes?.length===1 ? part.hashes.indexOf(legacyHashes[0]) : -1;
+        const legacyClosed = legacy?.status === 'selected' && legacyIndex >= 0 || legacy?.status === 'skipped' &&
+          (voice ? legacyIndex >= 0 : legacyHashes?.length === part.hashes.length && part.hashes.every((hash,i)=>hash===legacyHashes[i]));
+        const answer = part.answer;
+        const status = answer ? answer.method === 'skip' ? 'skipped' : 'selected' : legacyClosed ? legacy.status : 'active';
+        const index = answer?.index ?? legacyIndex;
+        const controls = status === 'active' && native && this.doc.querySelectorAll('#'+CSS.escape(siteId)).length === 1 &&
+          ArenaNativeQuestions.networkControls(native,part);
+        collection.push({id,question:voice ? 'Which voice sample do you want to continue with?' : 'Which image do you prefer?',
+          status,options,sources:status === 'selected' || voice && status === 'skipped' ? [sources[index]] : sources,
+          ...(voice ? {players:sources,fallbackPlayers:controls?.players} : {images:sources,fallbackImages:controls?.players}),network:{siteId,part},
+          buttons:controls?.buttons,actionPlayers:controls?.players});
+        if (answer && pending?.answerJob && pending.wire.id === id && Number.isSafeInteger(pending.networkCursor) &&
+            pending.answer === (answer.method === 'skip' ? 'Skip' : options[answer.index]))
+          session.mediaFollowup = {after:pending.networkCursor,inputId:answer.inputId,anchor:siteId};
+      }
+      entry.row = {siteId,role:'assistant',nativeMessage:true,complete:proof.complete,text:proof.source,prose:proof.source,
+        responseText:proof.source,postImageProse:proof.source,networkMedia:true,imageChoices,audioChoices,
+        nativeQuestion:mounted?.nativeQuestion,
+        artifact:images.length && images.every(Boolean) ? {images,sources:images,
+          fallbackImages:findFallback('button[aria-label="Open in viewer"] img',proof.images)} : mounted?.artifact,
+        audioArtifact:audio.length && audio.every(Boolean) ? {players:audio,sources:audio,
+          fallbackPlayers:findFallback('audio[controls]',proof.audio)} : mounted?.audioArtifact};
+    }
+
+    projectSubmission(rows, {log,stream,chat}, projected) {
+      const expected = log.expected;
+      if (!stream || !expected?.receipt || expected.receipt !== stream.receipt) return;
+      const selection = {after:stream.cursor,submission:expected.receipt};
+      const evidence = readStream(this.doc,chat,selection);
+      if (evidence?.origin !== 'send') {
+        if (!evidence || evidence.status === 'unobserved') {
+          if (Date.now() - expected.issued < submissionFallbackMs) return 'pending';
+          return;
+        }
+        return evidence.status;
+      }
+      const {id,source,seq} = evidence;
+      if (typeof id !== 'string' || typeof source !== 'string' || !Number.isSafeInteger(seq)) return 'conflict';
+      const original = (expected.text + '\n\n' + expected.receipt).replace(/\r\n/g,'\n');
+      const received = source.replace(/\r\n/g,'\n');
+      // Arena's editor can serialize each staged line as a Markdown paragraph.
+      if (received !== original && received !== original.replaceAll('\n','\n\n')) return 'conflict';
+      const index = log.seen.length, siteId = 'chat-message-' + id;
+      const prior = projected.at(-1)?.row;
+      if (prior?.networkSubmission?.selection.submission === expected.receipt)
+        return rows[index] === prior && prior.siteId === siteId && prior.networkSubmission.seq === seq ? undefined : 'conflict';
+      const row = {role:'user',siteId,nativeMessage:true,text:source,complete:true,lastLine:expected.receipt,
+        networkSubmission:{chat,id,source,seq,selection}};
+      const entry = {row,index};
+      if (rows[index]?.role === 'user' && rows[index].siteId !== siteId ||
+          log.seen.some(old=>old.siteId === siteId) || !this.placeSubmission(rows,entry)) return 'conflict';
+      projected.push(entry);
+    }
+
+    placeSubmission(rows, {row,index}) {
+      this.submittedNodes.delete(row);
+      const mounted = rows.findIndex(candidate=>candidate.siteId === row.siteId);
+      const next = rows[index];
+      if (mounted === index && next.role !== 'assistant' &&
+          !rows.slice(index+1).some(candidate=>candidate.siteId === row.siteId)) {
+        if (/^Bridge delivery [a-f0-9]{32}$/.test(next.lastLine) && next.lastLine !== row.lastLine) return false;
+        const node = this.submittedNodes.get(next);
+        if (node) this.submittedNodes.set(row,node);
+        rows[index] = row;
+        return true;
+      }
+      if (mounted !== -1 || rows.length < index) return false;
+      if (next && !followsNativeMessage(next.siteId,row.siteId)) return false;
+      rows.splice(index,0,row);
+      return true;
+    }
+
+    placeStreamReply(rows, {row,echoId,media,followup}) {
+      const linkedMedia = media || followup;
+      const echo = rows.findIndex(candidate=>(candidate.role === 'user' || linkedMedia && candidate.role === 'assistant') &&
+        candidate.siteId === echoId);
+      if (echo < 0 || rows.slice(echo+1).some(candidate=>candidate.siteId === echoId)) return false;
+      const next = rows[echo+1];
+      if (next?.siteId === row.siteId && next.role !== 'user' && (media || !next.artifact && !next.nativeQuestion &&
+          !next.imageChoices?.length && !next.audioChoices?.length && !next.audioArtifact)) {
+        rows[echo+1] = row;
+        return true;
+      }
+      if ((!next || next.role === 'user' || linkedMedia && followsNativeMessage(next.siteId,row.siteId)) &&
+          !rows.some(candidate=>candidate.siteId === row.siteId)) {
+        rows.splice(echo+1,0,row);
+        return true;
+      }
+      return false;
+    }
+
     recoverToolReply(row, delivery) {
+      if (row.streamReply) return;
       const node = this.replyNodes.get(row);
       if (!row.complete) return;
       const previous = this.originalReplies.get(node);
@@ -641,6 +891,12 @@ const ArenaPage = (() => {
     }
 
     confirmToolReply(row, receipt) {
+      if (row.streamReply) {
+        const {chat,id,selection} = row.streamReply;
+        const evidence = readStream(this.doc,chat,selection);
+        return receipt?.origin === 'stream' && receipt.siteId === row.siteId &&
+          evidence?.origin === 'stream' && evidence.id === id && evidence.source === receipt.source;
+      }
       const node = this.replyNodes.get(row);
       const original = this.originalReplies.get(node);
       const origin = receipt?.origin ?? original?.origin;
@@ -654,6 +910,7 @@ const ArenaPage = (() => {
     }
 
     captureReplySource(row) {
+      if (row.streamReply) return row.copiedMarkdown;
       const node = this.replyNodes.get(row);
       if (!node || !row.complete || !row.text) return;
       if (row.copiedMarkdown !== undefined) return row.copiedMarkdown;
@@ -669,6 +926,32 @@ const ArenaPage = (() => {
     }
 
     historyReplySource(row, origin) {
+      if (row.networkSubmission) {
+        const submission = row.networkSubmission;
+        const {chat,id,source,seq,selection} = submission;
+        const evidence = readStream(this.doc,chat,selection);
+        if (evidence?.status === 'pending') return;
+        if (evidence?.status === 'conflict' || evidence?.origin === 'send' &&
+            (evidence.id !== id || evidence.seq !== seq || evidence.source !== source)) return {status:'conflict'};
+        const node = this.submittedNodes.get(row);
+        const copy = node && readReply(node,'arena-harness-check-submitted')?.source;
+        if (typeof copy === 'string') {
+          const snapshot = copy.replace(/\r\n/g,'\n').trimEnd();
+          // Keep the native Copy baseline separate from the accepted request.
+          // A redraw or missing button cannot invalidate prior acceptance.
+          if (submission.copy !== undefined && submission.copy !== snapshot) return {status:'conflict'};
+          if (snapshot.endsWith('\n'+row.lastLine)) submission.copy = snapshot;
+        }
+        return source;
+      }
+      if (row.streamReply && origin === 'stream') {
+        const evidence = readStream(this.doc,row.streamReply.chat,{id:row.streamReply.id});
+        return evidence?.status === 'rich' ? {status:'conflict'} : evidence?.source ?? evidence;
+      }
+      if (row.streamReply && origin === 'copy') {
+        const mounted = this.messageNodes().find(node=>messageSiteId(node) === row.siteId);
+        return mounted && readReply(mounted,'arena-harness-check-history')?.source;
+      }
       const submitted = this.submittedNodes.get(row);
       if (submitted) return readReply(submitted,'arena-harness-check-submitted')?.source;
       const node = this.replyNodes.get(row);
@@ -692,9 +975,9 @@ const ArenaPage = (() => {
       return this.messageNodes().map(messageSiteId);
     }
 
-    rows() {
+    rows(session) {
       const priorImages = new Set();
-      return this.messageNodes().map(node => {
+      const rows = this.messageNodes().map(node => {
           const isUser = node.matches(users) || node.querySelector('.group.items-end .bg-surface-raised .prose')
             || node.matches('.group.items-end') && node.querySelector('.bg-surface-raised .prose');
           const ended = all(node,'span[aria-label*="Response ended" i]').some(marker =>
@@ -772,6 +1055,7 @@ const ArenaPage = (() => {
               (!original.reply.toolFrame || row.visibleToolMarker)) Object.assign(row,original.reply,{sourceOrigin:original.origin});
           return row;
         });
+      return session ? this.projectStreamReplies(rows,session) : rows;
     }
 
     selectNativeAnswer(request) {
@@ -782,27 +1066,29 @@ const ArenaPage = (() => {
       current.buttons[current.options.indexOf(request.answer)].click();
     }
 
-    selectImageChoice(request, sources) {
-      const matches=this.rows().flatMap(row=>row.imageChoices).filter(card=>card.id===request.id);
+    selectImageChoice(request, sources, session) {
+      const matches=this.rows(session).flatMap(row=>row.imageChoices ?? []).filter(card=>card.id===request.id);
       const current=matches[0];
       if (matches.length!==1 || current.status!=='active' || !ArenaBridge.sameQuestion(current,request) ||
           sources.length!==current.sources.length || !sources.every((source,index)=>source===current.sources[index]) ||
           !current.options.includes(request.answer)) throw Error('The original Arena image choices or previews changed.');
-      current.buttons[current.options.indexOf(request.answer)].click();
+      const button = current.buttons?.[current.options.indexOf(request.answer)];
+      if (!active(button)) throw Error('The selected Arena image control is unavailable.');
+      button.click();
     }
 
-    async selectAudioChoice(request, sources, stillCurrent, attemptPlayback = true) {
+    async selectAudioChoice(request, sources, stillCurrent, attemptPlayback = true, session) {
       const find=()=>{
-        const matches=this.rows().flatMap(row=>row.audioChoices).filter(card=>card.id===request.id);
+        const matches=this.rows(session).flatMap(row=>row.audioChoices ?? []).filter(card=>card.id===request.id);
         const card=matches[0];
         if (!stillCurrent() || matches.length!==1 || card.status!=='active' || !ArenaBridge.sameQuestion(card,request) ||
             sources.length!==card.sources.length || !sources.every((source,index)=>source===card.sources[index]) ||
-            !card.options.includes(request.answer))
+            !card.options.includes(request.answer) || !card.buttons?.[card.options.indexOf(request.answer)])
           throw Error('The original Arena voice choices or previews changed.');
         return card;
       };
       const current=find(), index=current.options.indexOf(request.answer);
-      const sound=current.players[index];
+      const sound=(current.actionPlayers ?? current.players)[index];
       if (current.buttons[index].disabled && sound) {
         if (!attemptPlayback) return false;
         const wasPaused=sound.paused, wasMuted=sound.muted;
@@ -850,9 +1136,9 @@ const ArenaPage = (() => {
         issue, ready: idle && !value && !upload };
     }
 
-    continueWork({value = '', attachmentScope = null, ownedField = null, ownedText = value} = {}) {
+    continueWork({value = '', attachmentScope = null, ownedField = null, ownedText = value, session} = {}) {
       const state = this.state();
-      const last = this.rows().at(-1);
+      const last = this.rows(session).at(-1);
       if (this.continuedReview || !state.reviewAction || state.ambiguous || state.generating || state.issue || state.verification ||
           state.field && state.value !== value || state.upload && state.scope !== attachmentScope ||
           last?.role !== 'assistant' || !last.complete) return false;
@@ -866,6 +1152,11 @@ const ArenaPage = (() => {
       this.continuedReview = true;
       state.reviewAction.click();
       return true;
+    }
+
+    clearOwnedDraft(text) {
+      const state=this.state();
+      if (text && state.idle && !state.upload && state.value===text) insertDraft(this.doc,state.field,'');
     }
 
     browserAttachment({scope,upload}) {
@@ -886,7 +1177,7 @@ const ArenaPage = (() => {
       };
     }
 
-    async submit(job, expectedDraft, sameContext, beforeClick, retained = null, recover = false, discardStagedText = null, readChunk = null) {
+    async submit(job, expectedDraft, sameContext, beforeClick, retained = null, recover = false, discardStagedText = null, readChunk = null, session) {
       const suffix = typeof job.receipt==='string' && /^Bridge delivery [a-f\d]{32}$/.test(job.receipt) ?
         '\n\n'+job.receipt : '';
       const payloadText = suffix && job.text.endsWith(suffix) ? job.text.slice(0,-suffix.length) : job.text;
@@ -927,7 +1218,7 @@ const ArenaPage = (() => {
         if (staged && !state.field && draft(field) !== expected)
           throw Error('The Arena draft changed before Send. Your draft was kept.');
         if (state.review && recover) {
-          this.continueWork({value: canRestore ? '' : expected, attachmentScope: attaching ? scope : null,
+          this.continueWork({session,value: canRestore ? '' : expected, attachmentScope: attaching ? scope : null,
             ownedField: staged ? field : null, ownedText: expected});
           return null;
         }
@@ -1034,7 +1325,7 @@ const ArenaPage = (() => {
           throw Error('The Arena Send control changed during verification. Inspect the draft.');
         if (!accepted()) throw Error('Attachments changed before Send. Inspect the Arena draft.');
         checkLimit(final.field);
-        beforeClick();
+        beforeClick(this.streamCursor());
         final.button.click();
         return true;
       }, recover ? 7000 : 2500, 'Arena did not enable Send for the preserved draft. Inspect the composer.');

@@ -95,6 +95,115 @@ test('paired page consumes one job, posts its echo and final exactly once, and s
 });
 
 const shotJob='dad0beef0123456789abcdef01234567';
+test('only a new Desktop job recovers a timed-out accepted draft in the same binding',async()=>{
+  const chat='https://arena.ai/agent/recovery', initial={role:'assistant',siteId:'previous',text:'Previous',complete:true};
+  const rows=[initial], events=[], clicks=[];
+  let control,tick,now=100000,draft='',offered={id:shotJob,text:'First request'};
+  const ctx=vm.createContext({location:{href:chat},crypto,URL,document:{documentElement:{}},addEventListener(){},
+    Date:class extends Date{static now(){return now;}},MutationObserver:class{observe(){}},setInterval:fn=>{tick=fn;},
+    ArenaPage:class {
+      state(){return {idle:true,ready:!draft,value:draft};}
+      rows(session){return session ? rows.slice() : [initial];}
+      submissionProgress(){return undefined;}
+      clearOwnedDraft(text){assert.equal(draft,text);draft='';}
+      async submit(job,unused,guard,beforeClick){
+        assert.ok(guard());beforeClick(1);clicks.push(job.id);draft=job.text;
+        const suffix=job.text.split('\n').at(-1);
+        rows.push({role:'user',nativeMessage:true,siteId:'chat-message-'+job.id,text:job.text,lastLine:suffix,
+          networkSubmission:{id:job.id,selection:{submission:suffix}}});
+      }
+    },
+    chrome:{runtime:{id:'test',onMessage:{addListener:fn=>{control=fn;}},sendMessage:async message=>{
+      assert.equal(message.binding,'b1');
+      if (message.type==='event') events.push(message.event);
+      if (message.type==='poll' && message.recoverTranscript) return {ok:true,recoverTranscript:!!offered};
+      if (message.type==='poll' && message.ready && offered) {
+        const job=offered;offered=null;return {ok:true,job,supportsReplyStartRecovery:true};
+      }
+      return {ok:true,supportsReplyStartRecovery:true};
+    }}}
+  });
+  for (const file of ['core.js','content.js']) vm.runInContext(fs.readFileSync(path.join(__dirname,'..',file),'utf8'),ctx);
+  const send=message=>new Promise(resolve=>control(message,{id:'test'},resolve));
+  const prepared=await send({type:'prepare',chat});
+  assert.ok(prepared.ok,prepared.error);
+  await send({type:'attach',chat,pageKey:prepared.pageKey,binding:'b1'});
+  await tick();await tick();now+=46000;await tick();
+  assert.equal(events.find(e=>e.kind==='blocked')?.replyStartTimeout,true);
+  assert.match(draft,/First request/);
+  const oldDraft=draft;
+  offered={id:'0123456789abcdef0123456789abcdef',text:'Second request'};
+  draft='A draft edited in Chrome';await tick();
+  assert.equal(draft,'A draft edited in Chrome');assert.deepEqual(clicks,[shotJob]);
+  rows.length=1;draft=oldDraft;
+  await tick();await tick();await tick();await tick();
+  assert.deepEqual(clicks,[shotJob,'0123456789abcdef0123456789abcdef']);
+});
+for (const progress of ['accepted','dispatched','started','native reply','empty assistant','duplicate assistant','verification']) {
+  test(`accepted delivery while Arena is ${progress}`,async()=>{
+    const chat='https://arena.ai/agent/wait', rows=[{role:'assistant',siteId:'old',text:'Previous reply',complete:true}], events=[];
+    let control,tick,now=100000,submits=0,offers=0,phase,verification=false;
+    const ctx=vm.createContext({location:{href:chat},crypto,URL,document:{documentElement:{}},addEventListener(){},
+      Date:class extends Date{static now(){return now;}},
+      MutationObserver:class{observe(){}},setInterval:fn=>{tick=fn;},
+      ArenaPage:class {
+        rows(){return rows.slice();}
+        state(){return {idle:!verification,ready:!verification,value:'',verification};}
+        submissionProgress(){return phase;}
+        async submit(job,draft,guard,beforeClick){
+          assert.ok(guard());beforeClick(1);submits++;
+          rows.push({role:'user',nativeMessage:true,siteId:'chat-message-input',text:job.text,
+            lastLine:job.text.split('\n').at(-1),networkSubmission:{id:'input'}});
+        }
+      },
+      chrome:{runtime:{id:'test',onMessage:{addListener:fn=>{control=fn;}},sendMessage:async message=>{
+        if (message.type==='event') events.push(message.event);
+        if (message.type==='poll' && message.ready) {
+          offers++;return {ok:true,job:{id:shotJob,text:'Probe'}};
+        }
+        return {ok:true};
+      }}}
+    });
+    for (const file of ['core.js','content.js'])
+      vm.runInContext(fs.readFileSync(path.join(__dirname,'..',file),'utf8'),ctx);
+    const send=message=>new Promise(resolve=>control(message,{id:'test'},resolve));
+    const prepared=await send({type:'prepare',chat});
+    assert.ok(prepared.ok,prepared.error);
+    await send({type:'attach',chat,pageKey:prepared.pageKey,binding:'b1'});
+    await tick();await tick();
+    assert.equal(events.filter(e=>e.kind==='sent').length,1);
+    if (['dispatched','started'].includes(progress)) phase=progress;
+    if (progress==='verification') verification=true;
+    if (progress==='native reply') rows.push({role:'assistant',siteId:'chat-message-reply',nativeMessage:true,text:'Generating',complete:false});
+    if (progress==='empty assistant') rows.push({role:'assistant',siteId:'chat-message-reply',nativeMessage:true,text:'',complete:false});
+    if (progress==='duplicate assistant') {
+      const shell={role:'assistant',siteId:'chat-message-reply',nativeMessage:true,text:'Generating',complete:false};
+      rows.push(shell,{...shell});
+    }
+    await tick();
+    now+=46000;await tick();
+    if (progress==='verification') {
+      verification=false;await tick();
+      assert.equal(events.some(e=>e.kind==='blocked'),false);
+      now+=46000;await tick();
+    }
+    const failures=events.filter(e=>e.kind==='blocked');
+    if (['started','native reply'].includes(progress)) assert.equal(failures.length,0);
+    else {
+      const stage=progress==='dispatched' ? /started processing.*no reply started/ : /accepted.*no processing start/;
+      assert.equal(failures.length,1);
+      assert.equal(failures[0].job,shotJob);
+      assert.match(failures[0].text,stage);
+      rows.push({role:'assistant',siteId:'chat-message-late',nativeMessage:true,text:'Late reply',complete:true,toolFrame:true});
+      await tick();now+=46000;await tick();
+      assert.equal(events.filter(e=>e.kind==='blocked').length,1);
+      assert.equal(events.filter(e=>e.kind==='assistant').length,0);
+    }
+    assert.equal(submits,1);
+    assert.equal(offers,1);
+  });
+}
+
 for (const [mode,marked] of [['redraw',true],['edit',true],['edit',false]]) {
   test(`acknowledged echo ${mode} before ${marked ? 'command' : 'final'} publication`,async()=>{
     const chat='https://arena.ai/agent/echo', rows=[{role:'assistant',siteId:'old',text:'Previous reply',complete:true}];
@@ -305,7 +414,9 @@ for (const outcome of ['source proof during HTTP acknowledgement','source proof 
     if (outcome==='verification before receipt') {
       assert.equal(events.some(e=>e.kind==='sent'),false);
       now+=60000;await tick();
+      assert.deepEqual(events.filter(e=>e.verificationRequired===true).map(e=>e.kind),['busy','busy']);
       verification=false;mutation();await tick();
+      assert.deepEqual(events.filter(e=>e.verificationRequired===false).map(e=>e.kind),['busy']);
       assert.equal(events.some(e=>['blocked','uncertain'].includes(e.kind)),false,'verification time does not expire the receipt timer');
       rows.push(deferredEcho);mutation();await tick();await tick();
       assert.deepEqual(events.filter(e=>e.kind==='sent').map(e=>e.job),[shotJob]);
@@ -368,6 +479,7 @@ for (const outcome of ['source proof during HTTP acknowledgement','source proof 
       now+=60000;mutation();await tick();
       assert.equal(events.some(e=>['blocked','uncertain','assistant'].includes(e.kind)),false);
       assert.match(events.find(e=>e.kind==='busy' && /Security Verification/.test(e.text))?.text,/complete/i);
+      assert.ok(events.some(e=>e.kind==='busy' && e.verificationRequired===true));
       assert.equal(polls.length,pollsBeforeVerification,'do not lease work while a manual check is visible');
       if (outcome==='verification navigation') {
         ctx.location.href='https://arena.ai/agent/another';
@@ -376,6 +488,7 @@ for (const outcome of ['source proof during HTTP acknowledgement','source proof 
         return;
       }
       verification=false;mutation();await tick();
+      assert.ok(events.some(e=>e.kind==='busy' && e.verificationRequired===false));
       now+=4000;mutation();await tick();
       assert.equal(events.some(e=>e.kind==='blocked'),false,'give the exact row time to return');
       if (outcome==='verification restores history' || pendingCommand) {

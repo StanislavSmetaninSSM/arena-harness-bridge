@@ -128,6 +128,41 @@ test('a pending voice playback reports its action once and keeps the original re
   assert.equal(peer.calls.filter(({method})=>method==='start').length,1)
 })
 
+test('Arena verification shows one pause and resume while the same provider request completes', async () => {
+  const { ArenaAdapter } = await import('../provider.mjs')
+  const peer = new BrowserPeer()
+  const rpc = peer.rpc.bind(peer)
+  const statuses = [
+    {state:'queued',verificationRequired:true},
+    {state:'waiting',verificationRequired:true},
+    {state:'waiting',verificationRequired:false,voicePlaybackRequired:true},
+    {state:'waiting',verificationRequired:false,voicePlaybackRequired:true},
+  ]
+  peer.rpc = async (method,args) => method==='status' && statuses.length ? statuses.shift() : rpc(method,args)
+  const events = await collect(new ArenaAdapter({},peer,1).stream(options))
+  const deltas = events.filter(event=>event.type==='text-delta')
+  assert.equal(deltas.length,4)
+  assert.match(deltas[0].text,/Arena ждёт проверки в Chrome/)
+  assert.match(deltas[1].text,/продолжаю исходный запрос/i)
+  assert.match(deltas[2].text,/play the chosen voice sample/i)
+  assert.equal(deltas[3].text,peer.reply.text)
+  assert.deepEqual(deltas.map(({index})=>index),[0,1,2,3])
+  assert.equal(peer.calls.filter(({method})=>method==='start').length,1)
+})
+
+test('loss of the verification status does not report a successful check', async () => {
+  const { ArenaAdapter } = await import('../provider.mjs')
+  const peer = new BrowserPeer()
+  const rpc = peer.rpc.bind(peer)
+  const statuses = [{state:'waiting',verificationRequired:true},{state:'waiting'}]
+  peer.rpc = async (method,args) => method==='status' && statuses.length ? statuses.shift() : rpc(method,args)
+  const events = await collect(new ArenaAdapter({},peer,1).stream(options))
+  const deltas = events.filter(event=>event.type==='text-delta')
+  assert.match(deltas[0].text,/Arena ждёт проверки в Chrome/)
+  assert.match(deltas[1].text,/не удалось подтвердить статус проверки/i)
+  assert.equal(deltas[2].text,peer.reply.text)
+})
+
 test('ordinary tool calls with overlapping voice prompts do not become bridge audio choices', async () => {
   const { ArenaAdapter } = await import('../provider.mjs')
   const original = options.messages[0]
@@ -623,7 +658,10 @@ test('ordinary requests and tool continuations do not collect or pass Computer U
   const current = system([activeSection(cuaSection,0)], [guide])
   const agent = {session:{id:options.sessionId}}
   const adapter = new ArenaAdapter({agents:{get:()=>agent}, tools:{get:()=>({name:'cua'})},
-    get:() => { throw Error('No native guide should be assembled before a help request') }}, new BrowserPeer())
+    get: name => {
+      if (name==='ptcRuntime') return undefined
+      throw Error('No native guide should be assembled before a help request')
+    }}, new BrowserPeer())
   for (const systemMessage of [legacy, current]) {
     for (const tools of [[runCode], [{name:'cua'}], [{name:'cua_run_code'}], []]) {
       const request = await adapter.request({...options,tools,messages:[systemMessage,...options.messages]})

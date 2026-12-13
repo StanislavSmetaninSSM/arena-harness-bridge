@@ -285,9 +285,11 @@ class DesktopJournal(Journal):
     supports_audio_choices = True
     supports_audio_questions = True
     supports_pairing_settlement = True
+    supports_reply_start_recovery = True
 
     def __init__(self, path, root, *, exclusive=False):
         super().__init__(path, root, exclusive=exclusive)
+        self._browser_verification = None
         self.sql.executescript("""
           CREATE TABLE IF NOT EXISTS desktop_session(id TEXT PRIMARY KEY);
           CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, session TEXT, fingerprint TEXT,
@@ -461,6 +463,10 @@ class DesktopJournal(Journal):
         now = time.monotonic()
         self._expire_unclaimed(now)
         self.last_poll = now
+
+    def observe_verification(self, binding, required):
+        self._observe_browser_poll()
+        self._browser_verification = (binding, required, self.last_poll)
 
     def bind(self,chat,tab,settled_delivery=None):
         if settled_delivery is not None and (not isinstance(settled_delivery, str)
@@ -715,6 +721,24 @@ class DesktopJournal(Journal):
         self.sql.execute("UPDATE request_context SET binding=NULL WHERE binding=?", (binding,))
         self.sql.execute("DELETE FROM catalog")
         self.sql.execute("DELETE FROM desktop_cancelled_deliveries")
+        self.sql.execute("INSERT OR REPLACE INTO desktop_transcript_faults VALUES(?,?)", (binding, data["id"]))
+        return True
+
+    def retire_reply_start_timeout(self, data):
+        binding, job = data["binding"], data.get("job")
+        if not isinstance(job, str) or not isinstance(data.get("text"), str) or not data["text"]:
+            raise Problem("A reply start timeout needs an accepted Desktop delivery and a reason")
+        request = self.one("""SELECT r.id FROM jobs j JOIN requests r ON r.job=j.id
+                              JOIN request_context c ON c.id=r.id JOIN desktop_session s ON s.id=r.session
+                              JOIN desktop_prompts p ON p.job=j.id
+                              WHERE j.id=? AND c.binding=? AND j.state IN ('waiting','uncertain')
+                              AND p.sent=1 AND r.reply IS NULL AND (r.error IS NULL OR r.error=?)""",
+                           (job, binding, DESKTOP_CANCELLED))
+        if not request:
+            raise Problem("Reply start timeout does not name an accepted Desktop delivery")
+        self.sql.execute("UPDATE requests SET error=COALESCE(error,?) WHERE id=?", (data["text"], request["id"]))
+        self.sql.execute("UPDATE jobs SET state='done' WHERE id=?", (job,))
+        self.observe_delivery("blocked", job)
         self.sql.execute("INSERT OR REPLACE INTO desktop_transcript_faults VALUES(?,?)", (binding, data["id"]))
         return True
 
@@ -1054,6 +1078,12 @@ class DesktopJournal(Journal):
                 reason = paused or (issue["reason"] if issue else None)
                 return {"state":state,"error":reason or "Inspect the Arena chat before resuming this delivery"}
             pending = {"state":"queued" if state in ("queued","files_queued","question_queued") else "waiting"}
+            if self._browser_verification:
+                binding, required, observed = self._browser_verification
+                if time.monotonic()-observed < BROWSER_POLL_GRACE_SECONDS and self.one("""
+                    SELECT 1 FROM request_context c JOIN binding b ON b.id=c.binding
+                    WHERE c.id=? AND c.binding=?""", (rid, binding)):
+                    pending["verificationRequired"] = required
             if state == "offered" and self.one("SELECT 1 FROM desktop_voice_playback WHERE job=?", (r["job"],)):
                 pending["voicePlaybackRequired"] = True
             return pending

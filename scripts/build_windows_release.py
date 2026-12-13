@@ -23,7 +23,7 @@ PYTHON_SHA256 = "90905e64a840557d8c1bc4f5b74db3d7ee85e3ffb217611cac1c7813acea415
 PLUGIN_FILES = (
     "companion.mjs", "cordis.patch.yml", "incoming-audio.mjs", "index.mjs", "outgoing-image.mjs",
     "original-files.mjs", "original-files.client.js",
-    "package.json", "pairing.mjs", "pairing.ps1", "provider.mjs", "tool-help.mjs", "README.md",
+    "package.json", "pairing.mjs", "pairing.ps1", "provider.mjs", "registry-sdk.mjs", "tool-help.mjs", "README.md",
 )
 EXTENSION_FILES = (
     "adapter.js", "content.js", "core.js", "generated-images.js", "manifest.json",
@@ -32,7 +32,7 @@ EXTENSION_FILES = (
 )
 
 
-def check_headless_release(npm, package, plugin_manifest):
+def check_headless_release(npm, package, plugin_manifest, bundled_runtime=None):
     """Exercise the candidate tarball using every supported Harness CLI before publishing the ZIP."""
     peers = plugin_manifest["peerDependencies"]
     harness_packages = ["@deepseek-ai/dsh", *(name for name in peers if name.startswith("@deepseek-ai/dsh-"))]
@@ -44,17 +44,36 @@ def check_headless_release(npm, package, plugin_manifest):
         print(f"Running the headless release check with DeepSeek Harness {version}", flush=True)
         with TemporaryDirectory(prefix="arena-headless-") as prefix:
             Path(prefix, "package.json").write_text('{"private":true}\n', encoding="utf-8")
-            # npm may otherwise resolve the plugin's peer range to a newer Harness than the CLI.
-            pins = [f"{name}@{version}" for name in harness_packages]
+            # The Desktop bundle can include prerelease dependencies unavailable on npm.
+            if bundled_runtime is not None:
+                pins = ["--legacy-peer-deps"]
+            else:
+                pins = [f"{name}@{version}" for name in harness_packages]
             subprocess.run([npm, "install", "--no-audit", "--no-fund", "--prefer-offline",
                             *pins, str(package)], cwd=prefix, check=True)
+            if bundled_runtime is not None:
+                runtime_modules = bundled_runtime / "node_modules"
+                target_modules = Path(prefix) / "node_modules"
+                shutil.copytree(runtime_modules / "@deepseek-ai", target_modules / "@deepseek-ai", dirs_exist_ok=True)
+                for module in runtime_modules.iterdir():
+                    target = target_modules / module.name
+                    if module.name.startswith(".") or target.exists():
+                        continue
+                    if module.is_dir():
+                        shutil.copytree(module, target)
+                    else:
+                        shutil.copyfile(module, target)
             for name in harness_packages:
                 installed = Path(prefix, "node_modules", name, "package.json")
                 actual = json.loads(installed.read_text(encoding="utf-8"))["version"]
                 if actual != version:
                     raise ValueError(f"Expected {name} {version} for headless tests, found {actual}")
+            environment = {**os.environ, "ARENA_DSH_PREFIX": prefix}
             subprocess.run([sys.executable, str(ROOT / "test_headless_harness.py"), "--release-check"],
-                           cwd=prefix, env={**os.environ, "ARENA_DSH_PREFIX": prefix}, check=True)
+                           cwd=prefix, env=environment, check=True)
+            if version == "0.2.3-alpha.3":
+                subprocess.run(["node", "--test", str(ROOT / "desktop-plugin/test/alpha3-tools.test.mjs")],
+                               cwd=prefix, env={**environment, "ARENA_DSH_ALPHA3_PREFIX": prefix}, check=True)
 
 
 def stage_python(plugin, archive):
@@ -113,6 +132,7 @@ def main():
     parser.add_argument("--version", required=True, help="Release version without a leading v")
     parser.add_argument("--output", type=Path, default=ROOT / "dist")
     parser.add_argument("--python-embed", type=Path, help="Use a locally cached, SHA-256-verified CPython ZIP")
+    parser.add_argument("--harness-runtime", type=Path, help="Use the extracted dsh directory from the official Desktop app.asar")
     args = parser.parse_args()
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.version):
         parser.error("Expected a version like 0.1.0")
@@ -153,7 +173,7 @@ def main():
                 entry = zipfile.ZipInfo(name)
                 entry.external_attr = 0o100644 << 16
                 archive.writestr(entry, source.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
-        check_headless_release(npm, package, json.loads((plugin / "package.json").read_text(encoding="utf-8")))
+        check_headless_release(npm, package, json.loads((plugin / "package.json").read_text(encoding="utf-8")), args.harness_runtime)
         setup = stage / SETUP_NAME
         compile_setup(temporary_zip, setup)
         publish_release(temporary_zip, setup, output)

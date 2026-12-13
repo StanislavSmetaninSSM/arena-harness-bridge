@@ -155,6 +155,35 @@ const ArenaNativeQuestions = (() => {
     } catch { return ''; }
   }
 
+  function networkControls(message, card) {
+    const sound = card.kind === 'audio';
+    const selector = sound ? 'audio[controls]' : 'button[aria-label^="View image "] img';
+    const content = '.prose,.markdown,blockquote,pre,code,form';
+    const assets = Array.from(message.querySelectorAll(selector)).filter(el=>shown(el) && !el.closest(content) &&
+      el.closest('[id^="chat-message-"]') === message);
+    const options = card.hashes.map(hash=>assets.filter(el=>
+      ArenaGeneratedImages.hash(el.currentSrc || el.getAttribute('src') || el.querySelector('source[src]')?.getAttribute('src'),
+        message.ownerDocument) === hash));
+    if (options.some(matches=>matches.length !== 1)) return;
+    const players = options.map(matches=>matches[0]);
+    const buttons = players.map(el=>{
+      for (let area=el.parentElement; area && area!==message; area=area.parentElement) {
+        if (assets.filter(candidate=>area.contains(candidate)).length !== 1) return;
+        const matches = Array.from(area.querySelectorAll('button')).filter(button=>shown(button) && !button.closest(content) &&
+          clean(button.innerText) === (sound ? 'Continue with this' : 'Select'));
+        if (matches.length) return matches.length === 1 ? matches[0] : undefined;
+      }
+    });
+    if (buttons.some(button=>!button) || new Set(buttons).size !== buttons.length) return;
+    for (let area=players[0].parentElement; area && area!==message; area=area.parentElement) {
+      if (!players.every(node=>area.contains(node)) || !buttons.every(node=>area.contains(node))) continue;
+      if (assets.filter(candidate=>area.contains(candidate)).length !== players.length) return;
+      const skips = Array.from(area.querySelectorAll('button')).filter(button=>shown(button) && !button.closest(content) &&
+        (sound ? clean(button.innerText) === 'Skip' : button.matches('[aria-label="Skip image selection"]')));
+      if (skips.length) return skips.length === 1 ? {buttons:[...buttons,skips[0]],players} : undefined;
+    }
+  }
+
   function voicePanel(panel) {
     const container = panel.querySelector(':scope > .p-3');
     const [header, options] = container?.children || [];
@@ -220,13 +249,27 @@ const ArenaNativeQuestions = (() => {
     return {choices,artifact:players.length || unavailable ? {players,sources,unavailable} : null};
   }
 
-  async function encodeAudio({players,sources}) {
+  async function encodeAudio({players,sources,fallbackPlayers}) {
     if (!players?.length || players.length>ArenaBridge.maxGeneratedImages || sources.length!==players.length)
       throw Error('Invalid Arena audio batch.');
     const wire=[];
     let remaining=maxAudioBytes;
-    for (const [index,sound] of players.entries()) {
-      const source=sources[index];
+    for (const [index,player] of players.entries()) {
+      let sound=player, source=sources[index];
+      if (typeof sound === 'string' && sound === source) {
+        try {
+          const file = await ArenaGeneratedImages.readResource(source,audioTypes,remaining);
+          wire.push({mediaType:file.type,data:await audioData(file)});
+          remaining -= file.size;
+          continue;
+        } catch(error) {
+          sound = fallbackPlayers?.[index];
+          const fallback = sound && audioSource(sound);
+          const expected = ArenaGeneratedImages.hash(source);
+          if (!expected || !fallback || ArenaGeneratedImages.hash(fallback,sound.ownerDocument) !== expected) throw error;
+          source = fallback;
+        }
+      }
       if (!source || !sound.isConnected || source!==audioSource(sound))
         throw Error('The Arena audio source changed before capture.');
       const response=await fetch(source,{redirect:'error',signal:AbortSignal.timeout(15000)});
@@ -246,16 +289,19 @@ const ArenaNativeQuestions = (() => {
       } finally { await stream.cancel().catch(()=>{}); }
       if (!chunks.length || !sound.isConnected || source!==audioSource(sound))
         throw Error('The Arena audio source changed or is empty.');
-      const data=await new Promise((resolve,reject)=>{
-        const reader=new FileReader();
-        reader.onerror=()=>reject(Error('Could not encode Arena audio.'));
-        reader.onload=()=>resolve(reader.result.slice(reader.result.indexOf(',')+1));
-        reader.readAsDataURL(new Blob(chunks,{type:mediaType}));
-      });
-      wire.push({mediaType,data});
+      wire.push({mediaType,data:await audioData(new Blob(chunks,{type:mediaType}))});
     }
     return wire;
   }
 
-  return {find,describe,findImageChoices,findAudio,encodeAudio};
+  function audioData(blob) {
+    return new Promise((resolve,reject)=>{
+      const reader=new FileReader();
+      reader.onerror=()=>reject(Error('Could not encode Arena audio.'));
+      reader.onload=()=>resolve(reader.result.slice(reader.result.indexOf(',')+1));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  return {find,describe,findImageChoices,findAudio,networkControls,encodeAudio};
 })();

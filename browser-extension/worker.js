@@ -264,6 +264,7 @@ async function dispatch(message, sender) {
       supportsNativeQuestions:supportsNativeQuestions && result.supportsNativeQuestions===true,
       supportsImageChoices:supportsNativeQuestions && result.supportsImageChoices===true,
       supportsAudioChoices:supportsNativeQuestions && result.supportsAudioChoices===true,
+      supportsReplyStartRecovery:result.supportsReplyStartRecovery===true,
       supportsAudioQuestions:supportsNativeQuestions && result.supportsAudioQuestions===true,
       nativeQuestionClosed:result.nativeQuestionClosed };
   }
@@ -277,9 +278,15 @@ async function dispatch(message, sender) {
   if (message.type !== 'event' || !message.event) throw Error('Invalid content request.');
   const { id, kind, text, job } = message.event;
   const body = { ...address(link), id, kind, text, job };
+  if ('verificationRequired' in message.event) {
+    if (kind!=='busy' || job !== undefined || typeof message.event.verificationRequired !== 'boolean')
+      throw Error('Invalid Arena verification status.');
+    body.verificationRequired = message.event.verificationRequired;
+  }
   if (kind==='busy' && job && job===link.lease && message.event.voicePlaybackRequired===true)
     body.voicePlaybackRequired=true;
   if (kind === 'blocked' && message.event.transcriptChanged === true) body.transcriptChanged = true;
+  if (kind === 'blocked' && message.event.replyStartTimeout === true) body.replyStartTimeout = true;
   if (kind === 'user' || kind === 'assistant') body.recoveredTranscript = message.recoveredTranscript;
   const previewCount=[message.event.choicePreviews,message.event.choiceAudio,message.event.questionAudio]
     .filter(preview=>preview!==undefined).length;

@@ -28,6 +28,42 @@ def tool_call(turn_id, name="read", arguments=None):
                                       "arguments":{} if arguments is None else arguments}) + '\n```'
 
 class DesktopProviderTests(unittest.TestCase):
+    def test_browser_verification_is_visible_on_the_original_delivery_until_cleared(self):
+        self.db.start(self.request)
+        verification = dict(self.addr, id="verify", kind="busy", verificationRequired=True,
+                            text="Waiting for Arena Security Verification in Chrome.")
+        with self.extension_client() as post:
+            self.assertEqual(post("event", dict(verification, tab=3))[0], 400)
+            self.assertEqual(post("event", dict(verification, verificationRequired="true"))[0], 400)
+            self.assertEqual(post("event", verification)[0], 200)
+            self.assertEqual(self.db.status("first", "desktop-session"),
+                             {"state":"queued", "verificationRequired":True})
+            self.assertIsNone(self.db.poll(self.addr, False))
+            original = self.db.poll(self.addr, True)["id"]
+            self.db.event(dict(self.addr, id="sent-once", kind="sent", job=original))
+            self.assertEqual(self.db.status("first", "desktop-session"),
+                             {"state":"waiting", "verificationRequired":True})
+            self.assertEqual(post("event", dict(verification, id="verify-cleared", verificationRequired=False))[0], 200)
+            self.assertEqual(self.db.status("first", "desktop-session"),
+                             {"state":"waiting", "verificationRequired":False})
+        self.assertIsNone(self.db.poll(self.addr, True))
+        self.db.event(dict(self.addr, id="original-answer", kind="assistant", replyTo=original, text="Same original reply"))
+        self.assertEqual(self.db.status("first", "desktop-session")["reply"]["text"], "Same original reply")
+
+    def test_verification_heartbeat_keeps_a_queued_request_alive_and_expires_if_browser_leaves(self):
+        clock = self.db._companion_started
+        with patch("arena_terminal.desktop_provider.time.monotonic", side_effect=lambda: clock):
+            self.db.start(self.request)
+            for index in range(3):
+                clock += 60
+                self.db.event(dict(self.addr, id=f"verify-{index}", kind="busy", verificationRequired=True))
+                self.assertEqual(self.db.status("first", "desktop-session"),
+                                 {"state":"queued", "verificationRequired":True})
+            clock += 91
+            terminal = self.db.status("first", "desktop-session")
+            self.assertEqual(terminal["state"], "failed")
+            self.assertNotIn("verificationRequired", terminal)
+
     def test_pair_status_observes_only_the_requested_session_and_preserves_delivery(self):
         self.db.start(self.request)
         first = self.db.poll(self.addr, True)["id"]
@@ -222,6 +258,32 @@ class DesktopProviderTests(unittest.TestCase):
         self.assertEqual(self.db.issues(), [])
         self.db.start(self.request)
         self.assertTrue(self.db.recover_transcript(dict(self.addr, ready=False, recoverTranscript="source-fault")))
+
+    def test_confirmed_start_timeout_allows_one_new_delivery_without_rebinding(self):
+        self.db.start(self.request)
+        old = self.db.poll(self.addr, True)["id"]
+        timeout = dict(self.addr, id="timed-out", kind="blocked", job=old, replyStartTimeout=True,
+                       text="Arena accepted the request. No processing start was observed.")
+        with self.assertRaises(Problem):
+            self.db.event(timeout)
+        self.db.event(dict(self.addr, id="sent", kind="sent", job=old))
+        self.db.event(timeout)
+        self.db.event(timeout)
+        self.assertEqual(self.db.status("first", "desktop-session"), {"state":"failed", "error":timeout["text"]})
+        probe = dict(self.addr, ready=False, recoverTranscript=timeout["id"])
+        self.assertFalse(self.db.recover_transcript(probe))
+        self.db.start(dict(self.request, requestId="new-prompt", text="New request"))
+        self.assertIsNone(self.db.poll(self.addr, True))
+        self.assertTrue(self.db.recover_transcript(probe))
+        resumed = dict(self.addr, recoveredTranscript=timeout["id"])
+        fresh = self.db.poll(resumed, True)["id"]
+        self.assertNotEqual(fresh, old)
+        self.db.event(dict(resumed, id="new-sent", kind="sent", job=fresh))
+        self.db.event(dict(resumed, id="late-tool", kind="assistant", replyTo=old, toolFrame=True, text=tool_call(old)))
+        self.assertEqual(self.db.status("new-prompt", "desktop-session"), {"state":"waiting"})
+        self.db.event(dict(resumed, id="new-reply", kind="assistant", replyTo=fresh, text="New result"))
+        self.assertEqual(self.db.status("new-prompt", "desktop-session")["reply"]["text"], "New result")
+        self.assertEqual(self.db.pending_calls(), [])
 
     def test_changed_transcript_invalidates_a_tool_reply_pending_desktop_pickup(self):
         self.db.start(self.request)

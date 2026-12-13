@@ -11,9 +11,26 @@ const { pathToFileURL } = require('node:url');
 
 function serveRawReplyFixture() {
   const assets = new Set(['/core.js','/generated-images.js','/native-questions.js','/raw-reply.js','/adapter.js']);
+  const hashes = ['A','B','C','D'].map(letter=>letter.repeat(43));
+  const pictures = [
+    'iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAIAAABvFaqvAAAAIElEQVR4nGN46utLFcQwatCoQaMGjRo0atCoQU8H3CAA1rJd7ni8W2oAAAAASUVORK5CYII=',
+    'iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAIAAABvFaqvAAAAIElEQVR4nGMIrH5JFcQwatCoQaMGjRo0atCoQYEDbhAABPTXbn9igS0AAAAASUVORK5CYII=',
+  ];
+  const waves = ['8080','00ff'].map(samples=>Buffer.from('524946462600000057415645666d74201000000001000100401f0000401f0000010008006461746102000000'+samples,'hex'));
   return createServer((request,response) => {
     const url = new URL(request.url,'http://127.0.0.1');
-    if (url.pathname === '/api/chat/fixture/events') {
+    if (request.method === 'POST' && url.pathname === '/api/chat/fixture/input') {
+      request.resume();
+      const accepted = !url.searchParams.has('rejected');
+      response.writeHead(accepted ? 200 : 429,{'Content-Type':'application/json'});
+      response.end(JSON.stringify(accepted ? {ok:true,seq:23} : {ok:false}));
+    } else if (url.pathname.startsWith('/api/chat/workspace/cas/user/')) {
+      const hash = url.pathname.split('/').at(-1);
+      const index = hash === 'E'.repeat(43) && url.searchParams.has('w') ? 0 : hashes.indexOf(hash);
+      if (index < 0) { response.writeHead(404).end(); return; }
+      response.writeHead(200,{'Content-Type':index < 2 ? 'image/png' : 'audio/wav'});
+      response.end(index < 2 ? Buffer.from(pictures[index],'base64') : waves[index-2]);
+    } else if (url.pathname === '/api/chat/fixture/events') {
       const scenario = url.searchParams.get('case');
       const id = scenario || 'fixture';
       const command = JSON.stringify({$harness:'tool_call',turn_id:'a'.repeat(32),name:'read',
@@ -21,6 +38,7 @@ function serveRawReplyFixture() {
       let markdown = scenario ? 'Before\n\n\x60\x60\x60json\n' + command + '\n\x60\x60\x60\n\nAfter'
         : '## Stream fixture\n\nSecond part \u{1F9EA}';
       if (url.searchParams.has('edited')) markdown=markdown.replace('fixture.txt','changed.txt');
+      if (url.searchParams.has('ordinary')) markdown='Before\n\n\x60\x60\x60json\n{"fixture":true}\n\x60\x60\x60';
       const chunks = [
         {type:'start',messageId:id},
         {type:'text-start',id:'first'}, {type:'text-delta',id:'first',delta:markdown.slice(0,17)},
@@ -28,7 +46,26 @@ function serveRawReplyFixture() {
         {type:'text-delta',id:'second',delta:markdown.slice(17)}, {type:'text-end',id:'second'},
         {type:'finish',messageMetadata:{nodeId:id,pending:false}},
       ];
-      if (scenario==='interrupted' || scenario==='late-finish' && !url.searchParams.has('recovered')) chunks.pop();
+      if (url.searchParams.has('input') && !url.searchParams.has('media'))
+        chunks.unshift({type:'data-agent-dispatch',data:{inputId:url.searchParams.get('input')}});
+      const media = url.searchParams.get('media');
+      if (media) {
+        const voice = media === 'voice' || media === 'audio';
+        const finals = media === 'audio' || media === 'images';
+        const toolName = voice ? finals ? 'generate_speech' : 'add_voice' : 'generate_image';
+        const items = hashes.slice(voice ? 2 : 0,voice ? 4 : 2);
+        const ids = finals ? ['tc_final_1','tc_final_2'] : ['tc_'+media];
+        chunks.unshift({type:'data-agent-dispatch',data:{inputId:url.searchParams.get('input')}});
+        const last = chunks.pop();
+        last.messageMetadata.pending = !finals;
+        ids.forEach(toolCallId=>chunks.push({type:'tool-input-available',toolName,toolCallId,input:{}}));
+        ids.slice().reverse().forEach(toolCallId=>chunks.push({type:'tool-output-available',toolCallId,
+          output:finals ? {status:'success',hash:items[ids.indexOf(toolCallId)]} :
+            {status:'awaiting_user_response',candidates:items.map((hash,index)=>({index,hash}))}}));
+        chunks.push(last);
+      }
+      if (scenario==='interrupted' || scenario==='late-finish' && !url.searchParams.has('recovered') ||
+          url.searchParams.has('partial')) chunks.pop();
       const records = chunks.map((data,seq_num)=>({seq_num,body:JSON.stringify({data})}));
       response.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8'});
       response.end('event: batch\ndata: ' + JSON.stringify({records}) + '\n\n');

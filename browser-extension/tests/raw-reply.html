@@ -374,7 +374,309 @@ try {
   submitted.querySelector('button').onclick=()=>navigator.clipboard.write([]);
   check(page.historyReplySource(page.rows()[0])===undefined && clipboardItemWrites===0,
     'an unsupported user Copy transport cannot overwrite the system clipboard');
+
+  main.replaceChildren();
+  const layout = {chat:location.href,log:new ArenaBridge.Transcript([])};
+  const scanLayout = extra => layout.log.scan(page.rows(layout),{...options,generating:true,...extra});
+  const echoReply = (job,sentId,text) => {
+    const {receipt} = ArenaBridge.delivery(text,job);
+    layout.stream = {cursor:page.streamCursor(),receipt};
+    layout.log.expect(job,text,null,receipt);
+    const bubble = document.createElement('article');
+    bubble.id = 'chat-message-' + sentId;
+    bubble.dataset.chatMessageId = sentId;
+    bubble.dataset.agentTranscriptMessage = 'true';
+    bubble.dataset.messageAuthorRole = 'user';
+    const body = document.createElement('div');
+    body.className = 'prose';
+    body.innerText = text + '\n\n' + receipt;
+    bubble.append(body);
+    main.append(bubble);
+    check(scanLayout()[0]?.kind === 'sent','only the exact echoed receipt opens the stream turn');
+  };
+  const first = '01a20904-1504-7264-b526-dfefcb99e51a';
+  const second = '01a20904-1506-7264-b526-dfefcb99e51a';
+  const addResponse = async (id, suffix = '') => {
+    await (await fetch('/api/chat/fixture/events?case='+id+suffix)).text();
+    await new Promise(resolve=>setTimeout(resolve,50));
+  };
+  echoReply(delivery,'01a20904-1503-7264-b526-dfefcb99e51a','Read the layout fixture');
+  await addResponse(first);
+  check(page.rows().length===1,'no assistant HTML has appeared');
+  const [detached] = scanLayout();
+  check(detached?.toolSource===controlled && detached.text==='Before\n\nAfter',
+    'the stream completes the turn and yields original tool JSON with no assistant row or finished badge');
+  check(layout.log.currentCommand(detached,page.rows(layout)) &&
+    page.confirmToolReply(page.rows(layout).at(-1),layout.log.replyRows.get(detached)),
+    'the pending command is confirmed by its stream ID before publication');
+  layout.log.acknowledgeReply(detached);
+
+  let reviews = 0;
+  const readState = page.state.bind(page);
+  page.state = () => ({reviewAction:{click:()=>reviews++},hiddenEditors:[]});
+  check(page.continueWork({session:layout}) && reviews===1,
+    'feedback for a completed response without assistant HTML still allows the next turn');
+  page.state = readState;
+
+  const shell = document.createElement('section');
+  shell.id = 'chat-message-' + first;
+  shell.className = 'new-layout';
+  shell.innerHTML = '<aside><strong>Late reflow</strong></aside>';
+  main.append(shell);
+  check(scanLayout({outgoing:true}).length===0 && !layout.log.fault,'late unrelated markup never repeats the tool');
+  echoReply('b'.repeat(32),'01a20904-1505-7264-b526-dfefcb99e51a','Show ordinary JSON');
+  const secondShell = document.createElement('article');
+  secondShell.id='chat-message-' + second;
+  secondShell.innerHTML='<div class="new-answer"><i>Another layout</i></div>';
+  main.append(secondShell);
+  await addResponse(second,'&ordinary');
+  const [plain] = scanLayout();
+  check(plain?.text==='Before\n\n'+block('{"fixture":true}') && !plain.toolFrame,
+    'the same binding accepts a second turn and keeps literal JSON visible');
+  layout.log.acknowledgeReply(plain);
+  check(!scanLayout({verifyEcho:true}).length && !layout.log.fault,'no response or command is delivered twice');
+
+  await addResponse(first,'&edited');
+  const revised = page.rows(layout).find(row=>row.siteId===shell.id);
+  check(!page.confirmToolReply(revised,{origin:'stream',siteId:shell.id,source:toolMarkdown}),
+    'an actual conflicting stream revision cannot authorize another command');
+
+  main.replaceChildren();
+  const distinct = {chat:location.href,log:new ArenaBridge.Transcript([])};
+  const issue = ArenaBridge.delivery('First pending turn',delivery);
+  distinct.stream = {cursor:page.streamCursor(),receipt:issue.receipt};
+  distinct.log.expect(delivery,'First pending turn',null,issue.receipt);
+  const userBubble = (id,text) => {
+    const el = document.createElement('article');
+    el.id = 'chat-message-' + id;
+    el.dataset.messageAuthorRole = 'user';
+    el.innerText = text;
+    main.append(el);
+  };
+  userBubble('01a20904-1507-7264-b526-dfefcb99e51a',issue.text);
+  check(distinct.log.scan(page.rows(distinct),options)[0]?.kind==='sent','fresh fixture echo is accepted');
+  userBubble('01a20904-1508-7264-b526-dfefcb99e51a','Unrelated change in the same chat');
+  await addResponse('01a20904-1509-7264-b526-dfefcb99e51a');
+  check(page.rows(distinct)[1].role==='user' && !distinct.streamReplies.length,
+    'a competing submission prevents assigning the stream to the previous turn');
+
+  main.replaceChildren();
+  const race = {chat:location.href,log:new ArenaBridge.Transcript([])};
+  race.stream = {cursor:page.streamCursor(),receipt:issue.receipt};
+  race.log.expect(delivery,'First pending turn',null,issue.receipt);
+  userBubble('01a20904-1510-7264-b526-dfefcb99e51a',issue.text);
+  race.log.scan(page.rows(race),options);
+  await addResponse('01a20904-1511-7264-b526-dfefcb99e51a');
+  const [queued] = race.log.scan(page.rows(race),options);
+  check(queued?.toolSource===controlled,'one eligible stream initially authorizes the pending call');
+  await addResponse('01a20904-1512-7264-b526-dfefcb99e51a','&partial');
+  check(!page.confirmToolReply(page.rows(race).at(-1),race.log.replyRows.get(queued)),
+    'a second stream opening before publication cancels the detached command even without HTML');
+
+  const sentLayout = () => {
+    main.replaceChildren();
+    return {chat:location.href,log:new ArenaBridge.Transcript([])};
+  };
+  const beginNetworkTurn = (layout, job, text) => {
+    const outbound = ArenaBridge.delivery(text,job);
+    layout.stream = {cursor:page.streamCursor(),receipt:outbound.receipt};
+    layout.log.expect(job,text,null,outbound.receipt);
+    return outbound;
+  };
+  const scanNetworkTurn = (layout, extra) => {
+    const rows = page.rows(layout);
+    return layout.log.scan(rows,{...options,submissionStatus:layout.submissionStatus,...extra});
+  };
+  const sendRequest = async (id, outbound, suffix = '') => {
+    const packet = {kind:'message',payload:{chatId:'agent-runner:fixture',messageId:id,trigger:'submit-message',
+      message:{id,role:'user',parts:[{type:'text',text:outbound.text}]}}};
+    await (await fetch('/api/chat/fixture/input'+suffix,{method:'POST',body:JSON.stringify(packet)})).text();
+    await new Promise(resolve=>setTimeout(resolve,50));
+  };
+  const network = sentLayout();
+  const netUser = '01a20904-1513-7264-b526-dfefcb99e51a';
+  const netReply = '01a20904-1514-7264-b526-dfefcb99e51a';
+  const netOutbound = beginNetworkTurn(network,'c'.repeat(32),'Send through Arena\nwith a second line\n\nand a separate paragraph');
+  const renderedOutbound = {...netOutbound,text:netOutbound.text.replaceAll('\n','\n\n')};
+  await sendRequest(netUser,renderedOutbound);
+  check(!page.rows().length && scanNetworkTurn(network)[0]?.kind==='sent',
+    'a confirmed POST produces a native sent event with no rendered user row');
+  await sendRequest(netUser,renderedOutbound);
+  await addResponse(netReply,'&ordinary');
+  const [networkReply] = scanNetworkTurn(network,{generating:true});
+  check(networkReply?.kind==='assistant' && networkReply.text==='Before\n\n'+block('{"fixture":true}') && !networkReply.toolFrame,
+    'the normal reply stream uses the confirmed network user ID even with both HTML rows absent');
+  network.log.acknowledgeReply(networkReply);
+  check(!scanNetworkTurn(network,{outgoing:true,verifyEcho:true}).length && !network.log.fault,
+    'a repeated acknowledgement cannot publish the user turn again');
+
+  const unobserved = beginNetworkTurn(network,'d'.repeat(32),'DOM backup');
+  network.log.expected.issued -= 4000;
+  userBubble('01a20904-1515-7264-b526-dfefcb99e51a',unobserved.text);
+  check(scanNetworkTurn(network)[0]?.kind==='sent',
+    'the prior detached history remains ordered and a later turn uses DOM if no POST is observed');
+
+  const recovered = sentLayout();
+  const retiredInput = '01a20905-1513-7264-b526-dfefcb99e51a';
+  const freshInput = '01a20905-1514-7264-b526-dfefcb99e51a';
+  const lateReply = '01a20905-1515-7264-b526-dfefcb99e51a';
+  const freshReply = '01a20905-1516-7264-b526-dfefcb99e51a';
+  recovered.retiredDeliveries = new Map([['chat-message-'+retiredInput,netOutbound.receipt]]);
+  const fresh = beginNetworkTurn(recovered,'9'.repeat(32),'Continue after timeout');
+  await sendRequest(freshInput,fresh);
+  check(scanNetworkTurn(recovered)[0]?.kind==='sent','the recovered chat confirms the new input only');
+  userBubble(retiredInput,netOutbound.text);
+  const late = document.createElement('article');
+  late.id='chat-message-'+lateReply;
+  late.dataset.messageAuthorRole='assistant';
+  late.innerText='Late output for the previous request';
+  main.append(late);
+  await addResponse(lateReply,'&input='+retiredInput);
+  check(!scanNetworkTurn(recovered).length && !recovered.log.fault && page.rows(recovered).length===1,
+    'a later assistant ID and the retired native echo cannot complete the new request');
+  await addResponse(freshReply,'&ordinary&input='+freshInput);
+  const [recoveredReply] = scanNetworkTurn(recovered,{generating:true});
+  check(recoveredReply?.kind==='assistant' && recoveredReply.replyTo==='9'.repeat(32) && !recoveredReply.toolFrame,
+    'the actual adapter delivers only the response tied to the fresh input in the same chat');
+
+  const deniedNetwork = sentLayout();
+  const rejectedId = '01a20904-1516-7264-b526-dfefcb99e51a';
+  const rejectedOutbound = beginNetworkTurn(deniedNetwork,'e'.repeat(32),'Failed network send');
+  userBubble(rejectedId,rejectedOutbound.text);
+  check(!scanNetworkTurn(deniedNetwork).length,'an optimistic visible echo waits for the network grace period');
+  await sendRequest(rejectedId,rejectedOutbound,'?rejected');
+  deniedNetwork.log.expected.issued -= 4000;
+  check(!scanNetworkTurn(deniedNetwork).length && deniedNetwork.submissionStatus==='rejected',
+    'an explicit rejection cannot use the optimistic DOM echo as proof');
+
+  const wrongText = sentLayout();
+  const wrongOutbound = beginNetworkTurn(wrongText,'2'.repeat(32),'First line\n\nSecond line');
+  const wrongId = '01a20904-1516-7a64-b526-dfefcb99e51a';
+  await sendRequest(wrongId,{...wrongOutbound,text:wrongOutbound.text.replace('First line\n\n','First line\n')});
+  check(!scanNetworkTurn(wrongText).length && wrongText.submissionStatus==='conflict',
+    'a successful POST with a different paragraph boundary and the correct stamp stays uncertain');
+
+  const editedNetwork = sentLayout();
+  const editedId = '01a20904-1517-7264-b526-dfefcb99e51a';
+  const editableOutbound = beginNetworkTurn(editedNetwork,'f'.repeat(32),'Original submitted Markdown');
+  userBubble(editedId,editableOutbound.text);
+  const physical = main.lastElementChild;
+  physical.dataset.agentTranscriptMessage = 'true';
+  physical.dataset.chatMessageId = editedId;
+  const originalBody = document.createElement('div');
+  originalBody.className = 'prose';
+  originalBody.innerText = editableOutbound.text;
+  const copyOriginal = document.createElement('button');
+  copyOriginal.setAttribute('aria-label','Copy');
+  let nativeSource = editableOutbound.text;
+  copyOriginal.onclick = () => navigator.clipboard.writeText(nativeSource);
+  physical.replaceChildren(originalBody,copyOriginal);
+  await sendRequest(editedId,editableOutbound);
+  check(scanNetworkTurn(editedNetwork)[0]?.kind==='sent','network accepts while the native original is available');
+  nativeSource = nativeSource.replace('Original submitted Markdown','Actually edited Markdown');
+  scanNetworkTurn(editedNetwork,{verifyEcho:true});
+  check(editedNetwork.log.transcriptChanged,'a change in the original Copy with the same ID and receipt still stops the turn');
+
+  const mediaSession = sentLayout();
+  const mediaId = value => '01a20904-'+value+'-7264-b526-dfefcb99e51a';
+  const imageInput = mediaId('1520'), imageReply = mediaId('1521'), imagePick = mediaId('1522');
+  const voiceReply = mediaId('1523'), voicePick = mediaId('1524'), finalReply = mediaId('1525');
+  const hashes = ['A','B','C','D'].map(letter=>letter.repeat(43));
+  const wire = card=>({id:card.id,question:card.question,options:card.options});
+  const media = source => new URL('/api/chat/workspace/cas/user/'+source,location.href).href;
+  const waitForObservation = () => new Promise(resolve=>setTimeout(resolve,75));
+  const renderChoice = (reply, input, entries, voice) => {
+    const article = document.createElement('article');
+    article.id = 'chat-message-'+reply;
+    const card = document.createElement('figure');
+    card.className = 'redesigned-panel';
+    const items = hashes.slice(voice ? 2 : 0,voice ? 4 : 2);
+    const select = (index,method) => {
+      entries.push({index,method});
+      const output = {status:'completed',selection_method:method,selected_index:index,
+        candidates:items.map((hash,index)=>({hash,index}))};
+      const tool = voice ? 'add_voice' : 'generate_image';
+      const packet = {kind:'message',payload:{chatId:'agent-runner:fixture',messageId:input,trigger:'submit-message',
+        message:{id:input,role:'user',parts:[{type:'data-tool-results',data:[{requestNodeId:reply,
+          tool,toolCallId:voice?'tc_voice':'tc_image',output}]}]}}};
+      void fetch('/api/chat/fixture/input',{method:'POST',body:JSON.stringify(packet)});
+    };
+    const skip = document.createElement('button');
+    skip.textContent = 'Skip';
+    if (!voice) skip.setAttribute('aria-label','Skip image selection');
+    skip.onclick = ()=>select(1,'skip');
+    const actions = document.createElement('nav');
+    actions.append(skip); card.append(actions);
+    items.forEach((hash,index)=>{
+      const tile = document.createElement('section');
+      const button = document.createElement('button');
+      button.textContent = voice ? 'Continue with this' : 'Select';
+      button.onclick = ()=>select(index,'user');
+      if (voice) {
+        const player = document.createElement('audio');
+        player.controls = true; player.src = media(hash); tile.append(player);
+      } else {
+        const preview = document.createElement('button');
+        preview.setAttribute('aria-label','View image '+(index+1));
+        const img = document.createElement('img');
+        img.src = media(hash)+'?w=640'; preview.append(img); tile.append(preview);
+      }
+      tile.append(button); card.append(tile);
+    });
+    article.append(card); main.append(article);
+  };
+  const sentMedia = beginNetworkTurn(mediaSession,'3'.repeat(32),'Show two previews');
+  await sendRequest(imageInput,sentMedia);
+  check(scanNetworkTurn(mediaSession)[0]?.kind==='sent','the media turn starts from the verified network echo');
+  await addResponse(imageReply,'&ordinary&media=image&input='+imageInput);
+  let currentChoice = () => page.rows(mediaSession).find(row=>row.siteId==='chat-message-'+imageReply)?.imageChoices[0];
+  check(currentChoice()?.sources.length===2 && page.rows().length===0,'both image previews exist before any cards are rendered');
+  const previewBytes = await ArenaGeneratedImages.encode(currentChoice());
+  check(previewBytes.length===2 && previewBytes[0].data!==previewBytes[1].data,'both image bytes arrive in stream order');
+  const imageClicks = [];
+  renderChoice(imageReply,imagePick,imageClicks,false);
+  check(!page.rows()[0].imageChoices.length,'legacy class recognizer cannot read the redesigned image gallery');
+  mediaSession.question={wire:wire(currentChoice()),answerJob:'i',answer:'Image 2',networkCursor:page.streamCursor()};
+  page.selectImageChoice({...mediaSession.question.wire,answer:'Image 2'},currentChoice().sources,mediaSession);
+  await waitForObservation();
+  check(imageClicks.length===1 && imageClicks[0].index===1 && currentChoice().status==='selected',
+    'the exact reordered-wrapper image control produces a network-confirmed selection');
+  await addResponse(voiceReply,'&ordinary&media=voice&input='+imagePick);
+  const continued = page.rows(mediaSession);
+  const voiceChoice = () => page.rows(mediaSession).find(row=>row.siteId==='chat-message-'+voiceReply)?.audioChoices[0];
+  check(continued.some(row=>row.siteId==='chat-message-'+voiceReply) && voiceChoice()?.sources.length===2,
+    'the next voice gallery is linked to the accepted choice without a visible echo');
+  mediaSession.log.finishNativeCard(continued[1],mediaSession.question.wire,'Image 2',null,
+    {...mediaSession.question.wire,status:'answered',selected:'Image 2'});
+  const voiceBytes = await ArenaNativeQuestions.encodeAudio(voiceChoice());
+  check(voiceBytes.length===2 && voiceBytes[0].data!==voiceBytes[1].data,'both voice bytes arrive in stream order');
+  const voiceClicks = [];
+  renderChoice(voiceReply,voicePick,voiceClicks,true);
+  const voiceSources = voiceChoice().sources;
+  mediaSession.question={wire:wire(voiceChoice()),answerJob:'a',answer:'Skip',networkCursor:page.streamCursor()};
+  await page.selectAudioChoice({...mediaSession.question.wire,answer:'Skip'},voiceSources,()=>true,true,mediaSession);
+  await waitForObservation();
+  check(voiceClicks.length===1 && voiceClicks[0].method==='skip' && voiceChoice().status==='skipped',
+    'Skip is acknowledged for the same network card and does not play or select a second option');
+  await addResponse(finalReply,'&ordinary&media=audio&input='+voicePick);
+  const final = page.rows(mediaSession).find(row=>row.siteId==='chat-message-'+finalReply);
+  check(final?.complete && final.audioArtifact?.sources.join()===voiceSources.join(),
+    'the audio continuation includes both completed files in call order even when completion order differs');
+
+  const blockedOriginal = media('E'.repeat(43));
+  const browserPreview = document.createElement('img');
+  main.append(browserPreview);
+  browserPreview.src = blockedOriginal+'?w=640';
+  await browserPreview.decode();
+  const fromPreview = await ArenaGeneratedImages.encode({images:[blockedOriginal],sources:[blockedOriginal],fallbackImages:[browserPreview]});
+  check(fromPreview.length===1 && fromPreview[0].data===previewBytes[0].data,'same-hash DOM preview is a fallback when the original URL fails');
+  browserPreview.src = media(hashes[1])+'?w=640';
+  await browserPreview.decode();
+  let wrongFallback = false;
+  try { await ArenaGeneratedImages.encode({images:[blockedOriginal],sources:[blockedOriginal],fallbackImages:[browserPreview]}); }
+  catch { wrongFallback = true; }
+  check(wrongFallback,'a fallback with different bytes at a different media hash stays rejected');
   document.querySelector('#out').textContent='All fixture checks passed';
-} catch(error){document.querySelector('#out').textContent=error.message;}
+} catch(error){document.querySelector('#out').textContent=error.stack;}
 })();
 </script>
